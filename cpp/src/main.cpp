@@ -273,6 +273,7 @@ struct AdaptiveSegment {
   double lower = 0.0;
   double upper = 0.0;
   FlowSample sample;
+  int depth = 0;
 };
 
 struct SegmentOperator {
@@ -307,7 +308,8 @@ void usage(std::ostream& out) {
          " (alias --relative_intensity_threshold; default 1e-3)\n"
          "  Analytical Python input: [--image-resolution NU NV]"
          " --image-bounds UMIN UMAX VMIN VMAX"
-         " --ray-bounds SMIN SMAX [--ray-samples NS]\n"
+         " --ray-bounds SMIN SMAX [--ray-samples NS]"
+         " [--adaptive-longitudinal [--integration-tolerance (0,1)]]\n"
          "  Viewing:  [--view-theta-deg 0..180] [--view-phi-deg degrees]\n"
          "Theta is measured from +z; phi is measured from +x in the xy plane.\n";
 }
@@ -489,10 +491,6 @@ Options parse_options(int argc, char** argv) {
   if (options.ray_bounds_given &&
       !(options.ray_bounds[0] < options.ray_bounds[1])) {
     throw std::invalid_argument("--ray-bounds requires SMIN less than SMAX");
-  }
-  if (options.adaptive_longitudinal) {
-    throw std::invalid_argument(
-        "--adaptive-longitudinal is not supported for analytical input");
   }
   if (!options.image_bounds_given || !options.ray_bounds_given) {
     throw std::invalid_argument(
@@ -1600,7 +1598,8 @@ bool refinement_criteria_pass(
     const std::vector<AdaptiveContext>& contexts, const double tolerance,
     std::vector<SegmentOperator>& left_operations,
     std::vector<SegmentOperator>& right_operations,
-    bool& pilot_missed_emission) {
+    bool& pilot_missed_emission,
+    const bool detect_pilot_missed_emission = true) {
   bool passes = true;
   left_operations.clear();
   right_operations.clear();
@@ -1627,7 +1626,8 @@ bool refinement_criteria_pass(
         right_half.transmission * left_half.source_contribution +
         right_half.source_contribution;
     const AdaptiveContext& context = contexts[i];
-    if (context.pilot_interval_source == 0.0 &&
+    if (detect_pilot_missed_emission &&
+        context.pilot_interval_source == 0.0 &&
         (coarse.source_contribution > 0.0 || fine_source > 0.0)) {
       pilot_missed_emission = true;
       return false;
@@ -2011,7 +2011,7 @@ void verify_reference_ray(std::vector<AdaptiveSegment>& segments,
               center_sample, left_sample, right_sample,
               segment.upper - segment.lower, ray_length_cm, length_scale_cm,
               frequencies, contexts[i], tolerance, left_operations,
-              right_operations, pilot_missed_emission)) {
+              right_operations, pilot_missed_emission, false)) {
         refined.push_back(segment);
         continue;
       }
@@ -2381,10 +2381,770 @@ AdaptiveRaySamples build_adaptive_ray_samples(
   return {device_segments, device_offsets};
 }
 
+std::vector<FlowSample> evaluate_analytical_samples(
+    const AnalyticalModel& model, const std::vector<Vector3>& positions,
+    const Options& options) {
+  if (positions.empty()) {
+    return {};
+  }
+  std::vector<double> density_values;
+  std::vector<double> temperature_values;
+  std::vector<double> electron_values;
+  std::vector<double> ion_charge2_values;
+  model.evaluate(positions, density_values, temperature_values, electron_values,
+                 ion_charge2_values);
+  if (density_values.size() != positions.size() ||
+      temperature_values.size() != positions.size() ||
+      electron_values.size() != positions.size() ||
+      ion_charge2_values.size() != positions.size()) {
+    throw std::runtime_error(
+        "analytical flow functions returned incompatible batch sizes");
+  }
+
+  std::vector<FlowSample> samples(positions.size());
+  for (std::size_t i = 0; i < positions.size(); ++i) {
+    const double density_ratio = density_values[i];
+    const double temperature_ratio = temperature_values[i];
+    const double electron_abundance = electron_values[i];
+    const double ion_charge2_abundance = ion_charge2_values[i];
+    if (!std::isfinite(density_ratio) || density_ratio < 0.0 ||
+        !std::isfinite(temperature_ratio) || temperature_ratio < 0.0 ||
+        !std::isfinite(electron_abundance) || electron_abundance < 0.0 ||
+        !std::isfinite(ion_charge2_abundance) ||
+        ion_charge2_abundance < 0.0) {
+      throw std::runtime_error(
+          "analytical flow functions must return finite, non-negative values");
+    }
+    if (density_ratio > 0.0 && temperature_ratio <= 0.0) {
+      throw std::runtime_error(
+          "temperature must be positive where density is non-zero");
+    }
+    const double temperature =
+        options.temperature_scale * temperature_ratio;
+    const double baryon_density =
+        options.number_density_scale * density_ratio;
+    const double electron_density = baryon_density * electron_abundance;
+    const double ion_charge2_density =
+        baryon_density * ion_charge2_abundance;
+    const double emission_measure = electron_density * ion_charge2_density;
+    const double ionic_charge =
+        electron_abundance > 0.0
+            ? ion_charge2_abundance / electron_abundance
+            : 0.0;
+    if (!std::isfinite(temperature) || !std::isfinite(emission_measure) ||
+        !std::isfinite(ionic_charge)) {
+      throw std::runtime_error(
+          "analytical flow values overflow physical normalization");
+    }
+    samples[i] = {temperature, emission_measure, ionic_charge, false};
+  }
+  return samples;
+}
+
+std::vector<double> analytical_intensity_scales(
+    const Options& options, const std::vector<double>& frequencies) {
+  const double reference_temperature = options.temperature_scale;
+  const double reference_emission_measure =
+      options.number_density_scale * options.number_density_scale;
+  const double reference_path_cm =
+      (options.ray_bounds[1] - options.ray_bounds[0]) *
+      options.length_scale_cm;
+  std::vector<double> scales;
+  scales.reserve(frequencies.size());
+  for (const double frequency : frequencies) {
+    const double x_nu =
+        kPlanck * frequency / (kBoltzmann * reference_temperature);
+    const double alpha =
+        kFreeFreeCoefficient / (frequency * frequency * frequency) *
+        std::sqrt(1.0 / reference_temperature) *
+        reference_emission_measure * one_minus_exp_negative(x_nu) *
+        free_free_gaunt_factor(reference_temperature, frequency, 1.0);
+    const double optical_depth = alpha * reference_path_cm;
+    const double scale =
+        planck_source_function(frequency, reference_temperature) *
+        one_minus_exp_negative(optical_depth);
+    scales.push_back(
+        scale > 0.0 && std::isfinite(scale)
+            ? scale
+            : std::numeric_limits<double>::min());
+  }
+  return scales;
+}
+
+struct AnalyticalAdaptiveTrial {
+  double lower = 0.0;
+  double upper = 0.0;
+  FlowSample center;
+  int depth = 0;
+  std::vector<AdaptiveContext> contexts;
+};
+
+struct AnalyticalAdaptiveRay {
+  Vector3 origin{};
+  double visible_min = 0.0;
+  double domain_max = 0.0;
+  bool visible = false;
+  std::vector<AnalyticalAdaptiveTrial> active;
+  std::vector<AdaptiveSegment> segments;
+};
+
+struct AnalyticalInitialInterval {
+  double lower = 0.0;
+  double upper = 0.0;
+  std::size_t center_index = 0;
+  std::size_t left_index = 0;
+  std::size_t right_index = 0;
+  std::vector<std::size_t> pilot_indices;
+};
+
+std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
+    const AnalyticalModel& model, const ImageGeometry& image,
+    const Options& options, const std::vector<AnalyticalAdaptiveRay>& rays,
+    const std::vector<double>& frequencies,
+    const std::vector<double>& image_scales) {
+  const std::size_t ray_count = rays.size();
+  std::vector<std::vector<AdaptiveSegment>> reference(ray_count);
+  std::vector<std::vector<std::vector<AdaptiveContext>>> reference_contexts(
+      ray_count);
+  std::vector<std::vector<AdaptiveSegment>> compressed(ray_count);
+  for (std::size_t ray = 0; ray < ray_count; ++ray) {
+    reference[ray] = rays[ray].segments;
+    std::sort(reference[ray].begin(), reference[ray].end(),
+              [](const AdaptiveSegment& first, const AdaptiveSegment& second) {
+                return first.lower < second.lower;
+              });
+    compressed[ray] = reference[ray];
+    if (!reference[ray].empty()) {
+      reference_contexts[ray] = build_segment_pilot_contexts(
+          reference[ray], frequencies, options.length_scale_cm, image_scales);
+    }
+  }
+
+  struct MergeCandidate {
+    std::size_t ray;
+    std::size_t first_segment;
+  };
+  for (int pass = 0; pass < kMaximumAdaptiveDepth; ++pass) {
+    std::vector<Vector3> positions;
+    std::vector<MergeCandidate> candidates;
+    std::vector<std::vector<std::vector<AdaptiveContext>>> contexts(
+        ray_count);
+    std::vector<std::vector<bool>> accepted(ray_count);
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      const auto& segments = compressed[ray];
+      accepted[ray].assign(segments.size() > 0 ? segments.size() - 1 : 0,
+                           false);
+      if (segments.size() < 2) {
+        continue;
+      }
+      contexts[ray] = build_segment_pilot_contexts(
+          segments, frequencies, options.length_scale_cm, image_scales);
+      for (std::size_t first = 0; first + 1 < segments.size(); ++first) {
+        if (segments[first].sample.opaque ||
+            segments[first + 1].sample.opaque) {
+          continue;
+        }
+        const double lower = segments[first].lower;
+        const double upper = segments[first + 1].upper;
+        const double middle = lower + (upper - lower) * 0.5;
+        positions.push_back(
+            {rays[ray].origin.x + image.los.x * middle,
+             rays[ray].origin.y + image.los.y * middle,
+             rays[ray].origin.z + image.los.z * middle});
+        candidates.push_back({ray, first});
+      }
+    }
+    if (candidates.empty()) {
+      break;
+    }
+    const std::vector<FlowSample> samples =
+        evaluate_analytical_samples(model, positions, options);
+    std::vector<std::vector<AdaptiveSegment>> merged_candidates(ray_count);
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      merged_candidates[ray].resize(accepted[ray].size());
+    }
+    bool any_merge = false;
+    for (std::size_t candidate_index = 0;
+         candidate_index < candidates.size(); ++candidate_index) {
+      const MergeCandidate& candidate = candidates[candidate_index];
+      const auto& segments = compressed[candidate.ray];
+      const std::size_t first = candidate.first_segment;
+      const AdaptiveSegment merged{
+          segments[first].lower, segments[first + 1].upper,
+          samples[candidate_index]};
+      const double total_ray_length_cm =
+          (rays[candidate.ray].domain_max -
+           rays[candidate.ray].visible_min) *
+          options.length_scale_cm;
+      if (merged_operator_matches(
+              segments, first, first + 2, merged, frequencies,
+              contexts[candidate.ray], total_ray_length_cm,
+              options.length_scale_cm, options.integration_tolerance)) {
+        accepted[candidate.ray][first] = true;
+        merged_candidates[candidate.ray][first] = merged;
+        any_merge = true;
+      }
+    }
+    if (!any_merge) {
+      break;
+    }
+
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      std::vector<AdaptiveSegment> next;
+      next.reserve(compressed[ray].size());
+      std::size_t segment = 0;
+      while (segment < compressed[ray].size()) {
+        if (segment + 1 < compressed[ray].size() &&
+            accepted[ray][segment]) {
+          next.push_back(merged_candidates[ray][segment]);
+          segment += 2;
+        } else {
+          next.push_back(compressed[ray][segment]);
+          ++segment;
+        }
+      }
+      compressed[ray] = std::move(next);
+    }
+  }
+
+  for (std::size_t ray = 0; ray < ray_count; ++ray) {
+    if (reference[ray].empty()) {
+      continue;
+    }
+    for (std::size_t frequency = 0; frequency < frequencies.size();
+         ++frequency) {
+      const double reference_intensity = integrate_adaptive_ray(
+          reference[ray], frequencies[frequency], options.length_scale_cm);
+      const double compressed_intensity = integrate_adaptive_ray(
+          compressed[ray], frequencies[frequency], options.length_scale_cm);
+      const double budget =
+          options.integration_tolerance *
+          reference_contexts[ray].front()[frequency].ray_intensity;
+      if (std::abs(reference_intensity - compressed_intensity) > budget) {
+        return reference;
+      }
+    }
+  }
+  return compressed;
+}
+
+AdaptiveRaySamples build_adaptive_analytical_ray_samples(
+    const AnalyticalModel& model, const ImageGeometry& image,
+    const Options& options,
+    const std::vector<std::array<double, 2>>& ray_coordinates,
+    const std::vector<double>& frequencies) {
+  const std::size_t ray_count = ray_coordinates.size();
+  const std::vector<double> image_scales =
+      analytical_intensity_scales(options, frequencies);
+  const double domain_min = options.ray_bounds[0];
+  const double domain_max = options.ray_bounds[1];
+  const double base_step =
+      (domain_max - domain_min) / static_cast<double>(options.ray_samples);
+  if (!(base_step > 0.0) || !std::isfinite(base_step)) {
+    throw std::runtime_error(
+        "adaptive ray interval length is not finite and positive");
+  }
+
+  std::size_t pilot_subdivisions = 1;
+  while (true) {
+    if (options.ray_samples >
+        kMaximumAdaptiveSegmentsPerRay / pilot_subdivisions) {
+      throw std::runtime_error(
+          "adaptive pilot integration exceeds the segment limit");
+    }
+    const std::size_t samples_per_base_interval = pilot_subdivisions + 3;
+    if (ray_count >
+        std::numeric_limits<std::size_t>::max() / options.ray_samples /
+            samples_per_base_interval) {
+      throw std::runtime_error(
+          "adaptive pilot sample count overflows addressable memory");
+    }
+    std::vector<AnalyticalAdaptiveRay> rays(ray_count);
+    std::vector<std::vector<AnalyticalInitialInterval>> initial_intervals(
+        ray_count);
+    std::vector<Vector3> initial_positions;
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      const double u_coordinate = ray_coordinates[ray][0];
+      const double v_coordinate = ray_coordinates[ray][1];
+      AnalyticalAdaptiveRay& state = rays[ray];
+      state.origin = {
+          image.u.x * u_coordinate + image.v.x * v_coordinate,
+          image.u.y * u_coordinate + image.v.y * v_coordinate,
+          image.u.z * u_coordinate + image.v.z * v_coordinate};
+      state.domain_max = domain_max;
+      state.visible = visible_ray_interval(
+          state.origin, image.los, model.opaque_objects, domain_min,
+          domain_max, state.visible_min);
+      if (!state.visible) {
+        continue;
+      }
+
+      for (std::size_t base_index = 0; base_index < options.ray_samples;
+           ++base_index) {
+        const double cell_lower =
+            domain_min + static_cast<double>(base_index) * base_step;
+        const double cell_upper =
+            base_index + 1 == options.ray_samples
+                ? domain_max
+                : domain_min + static_cast<double>(base_index + 1) * base_step;
+        const double lower = std::max(cell_lower, state.visible_min);
+        const double upper = cell_upper;
+        if (!(upper > lower)) {
+          continue;
+        }
+        const double middle = lower + (upper - lower) * 0.5;
+        AnalyticalInitialInterval interval;
+        interval.lower = lower;
+        interval.upper = upper;
+        interval.center_index = initial_positions.size();
+        initial_positions.push_back(
+            {state.origin.x + image.los.x * middle,
+             state.origin.y + image.los.y * middle,
+             state.origin.z + image.los.z * middle});
+        const double left_middle = lower + (middle - lower) * 0.5;
+        interval.left_index = initial_positions.size();
+        initial_positions.push_back(
+            {state.origin.x + image.los.x * left_middle,
+             state.origin.y + image.los.y * left_middle,
+             state.origin.z + image.los.z * left_middle});
+        const double right_middle = middle + (upper - middle) * 0.5;
+        interval.right_index = initial_positions.size();
+        initial_positions.push_back(
+            {state.origin.x + image.los.x * right_middle,
+             state.origin.y + image.los.y * right_middle,
+             state.origin.z + image.los.z * right_middle});
+        interval.pilot_indices.reserve(pilot_subdivisions);
+        for (std::size_t pilot = 0; pilot < pilot_subdivisions; ++pilot) {
+          const double pilot_s =
+              lower + (static_cast<double>(pilot) + 0.5) *
+                          (upper - lower) / pilot_subdivisions;
+          interval.pilot_indices.push_back(initial_positions.size());
+          initial_positions.push_back(
+              {state.origin.x + image.los.x * pilot_s,
+               state.origin.y + image.los.y * pilot_s,
+               state.origin.z + image.los.z * pilot_s});
+        }
+        initial_intervals[ray].push_back(std::move(interval));
+      }
+    }
+
+    const std::vector<FlowSample> initial_samples =
+        evaluate_analytical_samples(model, initial_positions, options);
+    bool pilot_missed_emission = false;
+    auto assess_trial = [&](const std::size_t ray_index, const double lower,
+                            const double upper, const FlowSample& center,
+                            const FlowSample& left, const FlowSample& right,
+                            const int depth,
+                            const std::vector<AdaptiveContext>& contexts,
+                            std::vector<AnalyticalAdaptiveTrial>& next) {
+      AnalyticalAdaptiveRay& ray = rays[ray_index];
+      std::vector<SegmentOperator> left_operations;
+      std::vector<SegmentOperator> right_operations;
+      bool missed_emission = false;
+      const double ray_length_cm =
+          (domain_max - ray.visible_min) * options.length_scale_cm;
+      const bool passes = refinement_criteria_pass(
+          center, left, right, upper - lower, ray_length_cm,
+          options.length_scale_cm, frequencies, contexts,
+          options.integration_tolerance, left_operations, right_operations,
+          missed_emission);
+      if (missed_emission) {
+        pilot_missed_emission = true;
+        return;
+      }
+      const double middle = lower + (upper - lower) * 0.5;
+      if (passes) {
+        if (ray.segments.size() + 2 > kMaximumAdaptiveSegmentsPerRay) {
+          throw std::runtime_error(
+              "adaptive longitudinal ray exceeds the segment limit");
+        }
+        ray.segments.push_back({lower, middle, left, depth + 1});
+        ray.segments.push_back({middle, upper, right, depth + 1});
+        return;
+      }
+      if (depth >= kMaximumAdaptiveDepth ||
+          !(middle > lower && middle < upper)) {
+        throw std::runtime_error(
+            "adaptive longitudinal refinement did not converge");
+      }
+      AnalyticalAdaptiveTrial left_trial{
+          lower, middle, left, depth + 1, contexts};
+      AnalyticalAdaptiveTrial right_trial{
+          middle, upper, right, depth + 1, contexts};
+      for (std::size_t frequency = 0; frequency < frequencies.size();
+           ++frequency) {
+        AdaptiveContext& left_context = left_trial.contexts[frequency];
+        left_context.foreground_transmission *=
+            right_operations[frequency].transmission;
+
+        AdaptiveContext& right_context = right_trial.contexts[frequency];
+        right_context.incoming_intensity =
+            left_operations[frequency].transmission *
+                contexts[frequency].incoming_intensity +
+            left_operations[frequency].source_contribution;
+      }
+      next.push_back(std::move(left_trial));
+      next.push_back(std::move(right_trial));
+    };
+
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      const auto& intervals = initial_intervals[ray];
+      if (intervals.empty()) {
+        continue;
+      }
+      std::vector<std::vector<AdaptiveContext>> contexts(
+          intervals.size(), std::vector<AdaptiveContext>(frequencies.size()));
+      for (std::size_t frequency_index = 0;
+           frequency_index < frequencies.size(); ++frequency_index) {
+        const double frequency = frequencies[frequency_index];
+        double incoming_intensity = 0.0;
+        for (std::size_t i = 0; i < intervals.size(); ++i) {
+          const AnalyticalInitialInterval& interval = intervals[i];
+          AdaptiveContext& context = contexts[i][frequency_index];
+          context.incoming_intensity = incoming_intensity;
+          double interval_source = 0.0;
+          double interval_transmission = 1.0;
+          const double pilot_length_cm =
+              (interval.upper - interval.lower) /
+              pilot_subdivisions * options.length_scale_cm;
+          for (const std::size_t sample_index : interval.pilot_indices) {
+            const SegmentOperator operation = segment_operator(
+                initial_samples[sample_index], frequency, pilot_length_cm);
+            interval_source =
+                operation.transmission * interval_source +
+                operation.source_contribution;
+            interval_transmission *= operation.transmission;
+          }
+          context.pilot_interval_source = interval_source;
+          context.pilot_interval_transmission = interval_transmission;
+          incoming_intensity =
+              interval_transmission * incoming_intensity + interval_source;
+        }
+        const double ray_intensity =
+            std::max(incoming_intensity, image_scales[frequency_index]);
+        double foreground_transmission = 1.0;
+        for (std::size_t i = intervals.size(); i > 0; --i) {
+          AdaptiveContext& context = contexts[i - 1][frequency_index];
+          context.ray_intensity = ray_intensity;
+          context.foreground_transmission = foreground_transmission;
+          foreground_transmission *= context.pilot_interval_transmission;
+        }
+      }
+      for (std::size_t i = 0; i < intervals.size(); ++i) {
+        const AnalyticalInitialInterval& interval = intervals[i];
+        assess_trial(ray, interval.lower, interval.upper,
+                     initial_samples[interval.center_index],
+                     initial_samples[interval.left_index],
+                     initial_samples[interval.right_index], 0, contexts[i],
+                     rays[ray].active);
+        if (pilot_missed_emission) {
+          break;
+        }
+      }
+      if (pilot_missed_emission) {
+        break;
+      }
+    }
+
+    while (!pilot_missed_emission) {
+      bool has_active_trials = false;
+      std::vector<Vector3> probe_positions;
+      struct TrialProbe {
+        std::size_t ray;
+        std::size_t trial;
+        std::size_t left_index;
+        std::size_t right_index;
+      };
+      std::vector<TrialProbe> probes;
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        for (std::size_t trial = 0; trial < rays[ray].active.size(); ++trial) {
+          has_active_trials = true;
+          const AnalyticalAdaptiveTrial& active = rays[ray].active[trial];
+          const double middle =
+              active.lower + (active.upper - active.lower) * 0.5;
+          const double left_middle =
+              active.lower + (middle - active.lower) * 0.5;
+          const double right_middle =
+              middle + (active.upper - middle) * 0.5;
+          const std::size_t left_index = probe_positions.size();
+          probe_positions.push_back(
+              {rays[ray].origin.x + image.los.x * left_middle,
+               rays[ray].origin.y + image.los.y * left_middle,
+               rays[ray].origin.z + image.los.z * left_middle});
+          const std::size_t right_index = probe_positions.size();
+          probe_positions.push_back(
+              {rays[ray].origin.x + image.los.x * right_middle,
+               rays[ray].origin.y + image.los.y * right_middle,
+               rays[ray].origin.z + image.los.z * right_middle});
+          probes.push_back({ray, trial, left_index, right_index});
+        }
+      }
+      if (!has_active_trials) {
+        break;
+      }
+      const std::vector<FlowSample> probe_samples =
+          evaluate_analytical_samples(model, probe_positions, options);
+      std::vector<std::vector<AnalyticalAdaptiveTrial>> next_active(ray_count);
+      for (const TrialProbe& probe : probes) {
+        const AnalyticalAdaptiveTrial& trial =
+            rays[probe.ray].active[probe.trial];
+        assess_trial(probe.ray, trial.lower, trial.upper, trial.center,
+                     probe_samples[probe.left_index],
+                     probe_samples[probe.right_index], trial.depth,
+                     trial.contexts, next_active[probe.ray]);
+        if (pilot_missed_emission) {
+          break;
+        }
+      }
+      if (pilot_missed_emission) {
+        break;
+      }
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        if (rays[ray].segments.size() + next_active[ray].size() >
+            kMaximumAdaptiveSegmentsPerRay) {
+          throw std::runtime_error(
+              "adaptive longitudinal ray exceeds the segment limit");
+        }
+        rays[ray].active = std::move(next_active[ray]);
+      }
+    }
+
+    if (pilot_missed_emission) {
+      const std::size_t maximum_pilot_subdivisions =
+          kMaximumAdaptiveSegmentsPerRay / options.ray_samples;
+      if (pilot_subdivisions > (maximum_pilot_subdivisions - 1) / 2) {
+        throw std::runtime_error(
+            "adaptive pilot refinement could not resolve emission missed "
+            "by the initial pilot");
+      }
+      pilot_subdivisions = pilot_subdivisions * 2 + 1;
+      continue;
+    }
+
+    bool restart_with_finer_pilot = false;
+    bool reference_converged = false;
+    for (int iteration = 0; iteration <= kMaximumAdaptiveDepth; ++iteration) {
+      std::vector<std::vector<std::vector<AdaptiveContext>>> contexts(
+          ray_count);
+      std::vector<Vector3> verification_positions;
+      struct VerificationProbe {
+        std::size_t ray;
+        std::size_t segment;
+        std::size_t left_index;
+        std::size_t right_index;
+      };
+      std::vector<VerificationProbe> probes;
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        auto& segments = rays[ray].segments;
+        std::sort(segments.begin(), segments.end(),
+                  [](const AdaptiveSegment& first,
+                     const AdaptiveSegment& second) {
+                    return first.lower < second.lower;
+                  });
+        if (segments.empty()) {
+          continue;
+        }
+        contexts[ray] = build_segment_pilot_contexts(
+            segments, frequencies, options.length_scale_cm, image_scales);
+        for (std::size_t segment = 0; segment < segments.size(); ++segment) {
+          const AdaptiveSegment& current = segments[segment];
+          const double middle =
+              current.lower + (current.upper - current.lower) * 0.5;
+          const double left_middle =
+              current.lower + (middle - current.lower) * 0.5;
+          const double right_middle =
+              middle + (current.upper - middle) * 0.5;
+          const std::size_t left_index = verification_positions.size();
+          verification_positions.push_back(
+              {rays[ray].origin.x + image.los.x * left_middle,
+               rays[ray].origin.y + image.los.y * left_middle,
+               rays[ray].origin.z + image.los.z * left_middle});
+          const std::size_t right_index = verification_positions.size();
+          verification_positions.push_back(
+              {rays[ray].origin.x + image.los.x * right_middle,
+               rays[ray].origin.y + image.los.y * right_middle,
+               rays[ray].origin.z + image.los.z * right_middle});
+          probes.push_back({ray, segment, left_index, right_index});
+        }
+      }
+      const std::vector<FlowSample> verification_samples =
+          evaluate_analytical_samples(model, verification_positions, options);
+      std::vector<std::vector<AdaptiveSegment>> verified_segments(ray_count);
+      std::vector<std::vector<AdaptiveSegment>> probe_segments(ray_count);
+      std::vector<std::vector<bool>> local_refinement(ray_count);
+      std::vector<bool> ray_needs_refinement(ray_count, false);
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        verified_segments[ray].reserve(rays[ray].segments.size());
+        probe_segments[ray].reserve(rays[ray].segments.size() * 2);
+        local_refinement[ray].assign(rays[ray].segments.size(), false);
+      }
+      for (const VerificationProbe& probe : probes) {
+        const AdaptiveSegment& segment =
+            rays[probe.ray].segments[probe.segment];
+        const FlowSample& left = verification_samples[probe.left_index];
+        const FlowSample& right = verification_samples[probe.right_index];
+        probe_segments[probe.ray].push_back(
+            {segment.lower, segment.lower + (segment.upper - segment.lower) *
+                                                0.5,
+             left, segment.depth + 1});
+        probe_segments[probe.ray].push_back(
+            {segment.lower + (segment.upper - segment.lower) * 0.5,
+             segment.upper, right, segment.depth + 1});
+        std::vector<SegmentOperator> left_operations;
+        std::vector<SegmentOperator> right_operations;
+        bool missed_emission = false;
+        const double ray_length_cm =
+            (rays[probe.ray].domain_max - rays[probe.ray].visible_min) *
+            options.length_scale_cm;
+        const bool passes = refinement_criteria_pass(
+            segment.sample, left, right, segment.upper - segment.lower,
+            ray_length_cm, options.length_scale_cm, frequencies,
+            contexts[probe.ray][probe.segment], options.integration_tolerance,
+            left_operations, right_operations, missed_emission, false);
+        if (missed_emission) {
+          restart_with_finer_pilot = true;
+          break;
+        }
+        if (!passes) {
+          if (segment.depth >= kMaximumAdaptiveDepth) {
+            throw std::runtime_error(
+                "adaptive longitudinal refinement did not converge");
+          }
+          local_refinement[probe.ray][probe.segment] = true;
+          ray_needs_refinement[probe.ray] = true;
+          verified_segments[probe.ray].push_back(
+              {segment.lower,
+               segment.lower + (segment.upper - segment.lower) * 0.5,
+               left, segment.depth + 1});
+          verified_segments[probe.ray].push_back(
+              {segment.lower + (segment.upper - segment.lower) * 0.5,
+               segment.upper, right, segment.depth + 1});
+        } else {
+          verified_segments[probe.ray].push_back(segment);
+        }
+      }
+      if (restart_with_finer_pilot) {
+        break;
+      }
+
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        if (rays[ray].segments.empty()) {
+          continue;
+        }
+        for (std::size_t frequency = 0; frequency < frequencies.size();
+             ++frequency) {
+          const double current_intensity = integrate_adaptive_ray(
+              rays[ray].segments, frequencies[frequency],
+              options.length_scale_cm);
+          const double probe_intensity = integrate_adaptive_ray(
+              probe_segments[ray], frequencies[frequency],
+              options.length_scale_cm);
+          const double budget =
+              options.integration_tolerance *
+              contexts[ray].front()[frequency].ray_intensity;
+          if (std::abs(current_intensity - probe_intensity) > budget) {
+            ray_needs_refinement[ray] = true;
+          }
+        }
+      }
+
+      bool all_rays_converged = true;
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        if (!ray_needs_refinement[ray]) {
+          continue;
+        }
+        all_rays_converged = false;
+        if (iteration == kMaximumAdaptiveDepth) {
+          throw std::runtime_error(
+              "adaptive longitudinal refinement did not converge");
+        }
+        if (std::none_of(local_refinement[ray].begin(),
+                         local_refinement[ray].end(),
+                         [](const bool value) { return value; })) {
+          if (probe_segments[ray].size() > kMaximumAdaptiveSegmentsPerRay) {
+            throw std::runtime_error(
+                "adaptive longitudinal ray exceeds the segment limit");
+          }
+          rays[ray].segments = std::move(probe_segments[ray]);
+        } else {
+          rays[ray].segments = std::move(verified_segments[ray]);
+        }
+      }
+      if (all_rays_converged) {
+        reference_converged = true;
+        break;
+      }
+    }
+
+    if (restart_with_finer_pilot) {
+      const std::size_t maximum_pilot_subdivisions =
+          kMaximumAdaptiveSegmentsPerRay / options.ray_samples;
+      if (pilot_subdivisions > (maximum_pilot_subdivisions - 1) / 2) {
+        throw std::runtime_error(
+            "adaptive pilot refinement could not resolve emission missed "
+            "by the initial pilot");
+      }
+      pilot_subdivisions = pilot_subdivisions * 2 + 1;
+      continue;
+    }
+    if (!reference_converged) {
+      throw std::runtime_error(
+          "adaptive longitudinal refinement did not converge");
+    }
+    const std::vector<std::vector<AdaptiveSegment>> selected_segments =
+        compress_analytical_rays(model, image, options, rays, frequencies,
+                                 image_scales);
+
+    std::vector<std::array<double, kAdaptiveSegmentFieldCount>>
+        packed_segments;
+    std::vector<std::size_t> host_offsets(ray_count + 1, 0);
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      const auto& segments = selected_segments[ray];
+      double maximum_remaining_temperature = 0.0;
+      for (const AdaptiveSegment& segment : segments) {
+        packed_segments.push_back(
+            {{segment.sample.temperature, segment.sample.emission_measure,
+              segment.sample.ionic_charge, segment.upper - segment.lower, 0.0,
+              maximum_remaining_temperature}});
+        maximum_remaining_temperature =
+            std::max(maximum_remaining_temperature,
+                     segment.sample.temperature);
+      }
+      host_offsets[ray + 1] = packed_segments.size();
+    }
+
+    AdaptiveSegmentView device_segments(
+        "adaptive_analytical_ray_segments", packed_segments.size(),
+        kAdaptiveSegmentFieldCount);
+    auto host_segments = Kokkos::create_mirror_view(device_segments);
+    for (std::size_t i = 0; i < packed_segments.size(); ++i) {
+      for (std::size_t field = 0; field < kAdaptiveSegmentFieldCount;
+           ++field) {
+        host_segments(i, field) = packed_segments[i][field];
+      }
+    }
+    Kokkos::deep_copy(device_segments, host_segments);
+
+    RayOffsetView device_offsets("adaptive_analytical_ray_offsets",
+                                 ray_count + 1);
+    auto host_offsets_view = Kokkos::create_mirror_view(device_offsets);
+    for (std::size_t i = 0; i < host_offsets.size(); ++i) {
+      host_offsets_view(i) = host_offsets[i];
+    }
+    Kokkos::deep_copy(device_offsets, host_offsets_view);
+    return {device_segments, device_offsets};
+  }
+}
+
 AdaptiveRaySamples build_analytical_ray_samples(
     const AnalyticalModel& model, const ImageGeometry& image,
     const Options& options,
     const std::vector<std::array<double, 2>>& ray_coordinates) {
+  if (options.adaptive_longitudinal) {
+    return build_adaptive_analytical_ray_samples(
+        model, image, options, ray_coordinates,
+        adaptive_reference_frequencies(options));
+  }
   const std::size_t ray_count = ray_coordinates.size();
   if (ray_count >
       std::numeric_limits<std::size_t>::max() / options.ray_samples) {
@@ -2766,7 +3526,14 @@ void write_analytical_spectrum(
       << image.v_min << ',' << image.v_max << '\n';
   out << "# ray_bounds_r0: " << options.ray_bounds[0] << ','
       << options.ray_bounds[1] << '\n';
-  out << "# longitudinal_integration: uniform_midpoint\n";
+  out << "# longitudinal_integration: "
+      << (options.adaptive_longitudinal ? "adaptive_refinement"
+                                        : "uniform_midpoint")
+      << '\n';
+  if (options.adaptive_longitudinal) {
+    out << "# integration_tolerance: " << options.integration_tolerance << '\n';
+    out << "# adaptive_reference_frequency_spacing_decades: 0.5\n";
+  }
   out << "# line_of_sight: " << image.los.x << ',' << image.los.y << ','
       << image.los.z << '\n';
   out << "frequency_hz,projected_intensity_area\n";

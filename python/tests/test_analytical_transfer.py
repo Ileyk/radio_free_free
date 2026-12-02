@@ -122,6 +122,112 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertEqual(parsed.observer_sampling.ray_bounds, (-1, 1))
         np.testing.assert_allclose(parsed.projected_intensity_area, fine)
 
+    def test_adaptive_uniform_flow_matches_fixed_transfer(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model_path = self.write_model(directory)
+            fixed, _ = self.run_transfer(
+                model_path, directory / "fixed.csv", 4, 8
+            )
+            adaptive, metadata = self.run_transfer(
+                model_path,
+                directory / "adaptive.csv",
+                4,
+                8,
+                ("--adaptive-longitudinal",),
+            )
+
+        np.testing.assert_allclose(adaptive, fixed, rtol=2e-12, atol=0)
+        self.assertIn("# longitudinal_integration: adaptive_refinement", metadata)
+        self.assertIn("# integration_tolerance: 0.001", metadata)
+        self.assertIn(
+            "# adaptive_reference_frequency_spacing_decades: 0.5", metadata
+        )
+
+    def test_adaptive_refinement_recovers_a_thin_emitting_layer(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model_path = directory / "thin-layer.py"
+            model_path.write_text(
+                "\n".join(
+                    [
+                        "import numpy as np",
+                        "coordinates = 'cartesian'",
+                        "opaque_objects = []",
+                        "def density(x1, x2, x3):",
+                        "    scaled = (x3 - 0.25) / 0.15",
+                        "    return np.where(",
+                        "        np.abs(scaled) < 1.0, (1.0 - scaled**2)**2, 0.0",
+                        "    )",
+                        "def temperature(x1, x2, x3):",
+                        "    return 1.0",
+                        "def electron_per_baryon(x1, x2, x3):",
+                        "    return 1.0",
+                        "def ion_charge2_per_baryon(x1, x2, x3):",
+                        "    return 1.0",
+                        "",
+                    ]
+                )
+            )
+            bounds = (-0.5, 0.5, -0.5, 0.5)
+            ray_bounds = (0.0, 1.0)
+            fixed, _ = self.run_transfer(
+                model_path,
+                directory / "fixed.csv",
+                1,
+                1,
+                image_bounds=bounds,
+                ray_bounds=ray_bounds,
+            )
+            adaptive, _ = self.run_transfer(
+                model_path,
+                directory / "adaptive.csv",
+                1,
+                1,
+                ("--adaptive-longitudinal",),
+                bounds,
+                ray_bounds,
+            )
+            fine, _ = self.run_transfer(
+                model_path,
+                directory / "fine.csv",
+                1,
+                256,
+                image_bounds=bounds,
+                ray_bounds=ray_bounds,
+            )
+
+        self.assertTrue(np.all(fixed == 0.0))
+        self.assertTrue(np.all(adaptive > 0.0))
+        np.testing.assert_allclose(adaptive, fine, rtol=2e-2, atol=0)
+
+    def test_adaptive_refinement_starts_at_analytic_opaque_boundary(self):
+        sphere = '[{"shape": "sphere", "center": (0, 0, 0), "radius": 0.5}]'
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model_path = self.write_model(directory, opaque_objects=sphere)
+            bounds = (-0.5, 0.5, -0.5, 0.5)
+            ray_bounds = (-1.0, 1.0)
+            fixed, _ = self.run_transfer(
+                model_path,
+                directory / "fixed.csv",
+                1,
+                8,
+                image_bounds=bounds,
+                ray_bounds=ray_bounds,
+            )
+            adaptive, _ = self.run_transfer(
+                model_path,
+                directory / "adaptive.csv",
+                1,
+                8,
+                ("--adaptive-longitudinal",),
+                bounds,
+                ray_bounds,
+            )
+
+        np.testing.assert_allclose(adaptive, fixed, rtol=2e-12, atol=0)
+
     def test_spherical_wind_spectrum_converges_with_image_and_ray_sampling(self):
         model_path = REPOSITORY_ROOT / "runs" / "1" / "model.py"
         physical_options = (

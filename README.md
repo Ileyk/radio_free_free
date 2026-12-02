@@ -149,7 +149,9 @@ four flow functions in batches on the host, caches physical ray-segment
 quantities, and performs the frequency-dependent transfer with Kokkos.
 Segment lengths are dimensionless in `R0` and are multiplied by `--length0`
 exactly once for optical depths; projected pixel areas receive the square of
-that scale exactly once. Adaptive longitudinal integration is not provided.
+that scale exactly once. Optional `--adaptive-longitudinal` starts with
+segments set by `--ray-samples` over `--ray-bounds` and bisects intervals when
+their estimated transfer error exceeds the requested tolerance.
 
 Building `rff-transfer` requires a Python development package, NumPy available
 to the Python interpreter selected by CMake, and Kokkos. The Python dependency
@@ -302,10 +304,25 @@ intensity already accumulated in the foreground. The default
 `--relative_intensity_threshold` is also accepted. The value must be greater
 than zero and less than one.
 
-Analytical transfer currently uses uniform midpoint sampling controlled by
-`--ray-samples`. Adaptive longitudinal refinement and compression are not
-available. Hydrodynamical quantities are cached during ray construction, and
-frequency-dependent transfer runs on the selected Kokkos backend.
+Analytical transfer uses uniform midpoint sampling by default. With
+`--adaptive-longitudinal`, `--ray-samples` sets the initial interval count
+across `--ray-bounds`; intervals are halved where the affine transfer-operator
+error exceeds `--integration-tolerance` (default `1e-3`). Refinement is tested
+at reference frequencies spaced by half a decade, and the resulting per-ray
+segments are reused for the full spectrum. A coarse pilot establishes a
+physically scaled ray error budget; pilot misses trigger a finer pilot, and
+the refined reference ray is independently checked for convergence. Adjacent
+segments are then tentatively merged using their affine transfer operators;
+the compressed ray is used only if a full-ray verification remains within the
+same error budget. Opaque surfaces are intersected analytically before
+refinement, so only visible material is sampled. The adaptive tolerance
+controls longitudinal sampling; image-plane resolution remains independently
+controlled by `--image-resolution`.
+
+Hydrodynamical quantities are evaluated in batches on the host and cached
+during ray construction; frequency-dependent transfer runs on the selected
+Kokkos backend. The output metadata records whether sampling was uniform or
+adaptive and includes the adaptive tolerance when enabled.
 
 Here `T` is the local physical temperature in K and `nu` is the observing
 frequency in Hz; `T_4 = T / 10^4 K` and `nu_9 = nu / 10^9 Hz`. For a flow
