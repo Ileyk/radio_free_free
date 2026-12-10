@@ -1,5 +1,17 @@
 import numpy as np
 
+coordinates = "cylindrical"
+opaque_objects = [
+    {"shape": "sphere", "center": (0, 2, 0), "radius": 1},
+    {
+        "shape": "cylinder",
+        "center": (0, 0, 0),
+        "radius": 0.8,
+        "height": 0.5,
+        "axis": (0, 0, 1),
+    },
+]
+
 R0=0.8
 th0=np.radians(45)  # semi-opening angle of the flow
 

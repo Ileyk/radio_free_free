@@ -12,6 +12,8 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,7 +34,7 @@ constexpr double kLightSpeed = 2.99792458e10;
 constexpr double kFreeFreeCoefficient = 3.692e8;
 constexpr double kSolarRadiusCm = 6.957e10;
 constexpr double kSqrtThreeOverPi = 1.7320508075688772935 / kPi;
-constexpr std::size_t kAdaptiveSegmentFieldCount = 6;
+constexpr std::size_t kAdaptiveSegmentFieldCount = 7;
 constexpr std::size_t kMaximumAdaptiveSegmentsPerRay = 262144;
 constexpr int kMaximumAdaptiveDepth = 20;
 using FieldView = Kokkos::View<double****, Kokkos::LayoutRight>;
@@ -41,6 +43,7 @@ using HostFieldView =
 using RaySampleView = Kokkos::View<double****, Kokkos::LayoutRight>;
 using AdaptiveSegmentView = Kokkos::View<double**, Kokkos::LayoutRight>;
 using RayOffsetView = Kokkos::View<std::size_t*>;
+using StopLocationView = Kokkos::View<double*>;
 
 KOKKOS_INLINE_FUNCTION
 double free_free_gaunt_factor(const double temperature,
@@ -300,7 +303,8 @@ struct OpaqueIntersectionDetected {
 };
 
 void usage(std::ostream& out) {
-  out << "Usage: rff-transfer --input model.py --output result.csv"
+  out << "Usage: rff-transfer --config parameters.ini\n"
+         "  Or: rff-transfer --input model.py --output result.csv"
          " --n0 cm^-3 --temperature0 K --length0 R_sun\n"
          "  Spectrum: [--mode spectrum] --frequency-min-hz Hz"
          " --frequency-max-hz Hz [--frequency-count N]\n"
@@ -310,6 +314,8 @@ void usage(std::ostream& out) {
          " --image-bounds UMIN UMAX VMIN VMAX"
          " --ray-bounds SMIN SMAX [--ray-samples NS]"
          " [--adaptive-longitudinal [--integration-tolerance (0,1)]]\n"
+         "  Config file sections: [model], [output], [physics], [spectrum],"
+         " [rays], [screen], [integration]\n"
          "  Viewing:  [--view-theta-deg 0..180] [--view-phi-deg degrees]\n"
          "Theta is measured from +z; phi is measured from +x in the xy plane.\n";
 }
@@ -352,7 +358,115 @@ std::size_t parse_count(const std::string& value) {
   return parse_integer_at_least(value, "--frequency-count", 2);
 }
 
-Options parse_options(int argc, char** argv) {
+std::string trim(const std::string& value) {
+  const std::size_t first = value.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) {
+    return {};
+  }
+  const std::size_t last = value.find_last_not_of(" \t\r\n");
+  return value.substr(first, last - first + 1);
+}
+
+std::map<std::string, std::map<std::string, std::string>>
+read_parameter_file(const std::string& path) {
+  std::ifstream input(path);
+  if (!input) {
+    throw std::runtime_error("cannot open parameter file: " + path);
+  }
+  std::map<std::string, std::map<std::string, std::string>> sections;
+  std::string section;
+  std::string line;
+  std::size_t line_number = 0;
+  while (std::getline(input, line)) {
+    ++line_number;
+    const std::string content = trim(line);
+    if (content.empty() || content.front() == '#' || content.front() == ';') {
+      continue;
+    }
+    if (content.front() == '[' && content.back() == ']') {
+      section = trim(content.substr(1, content.size() - 2));
+      if (section.empty()) {
+        throw std::runtime_error("empty section in parameter file at line " +
+                                 std::to_string(line_number));
+      }
+      if (sections.count(section) != 0) {
+        throw std::runtime_error("duplicate section [" + section +
+                                 "] in parameter file");
+      }
+      sections.emplace(section, std::map<std::string, std::string>{});
+      continue;
+    }
+    const std::size_t equals = content.find('=');
+    if (section.empty() || equals == std::string::npos) {
+      throw std::runtime_error("invalid parameter file syntax at line " +
+                               std::to_string(line_number));
+    }
+    const std::string key = trim(content.substr(0, equals));
+    std::string value = trim(content.substr(equals + 1));
+    if (key.empty() || value.empty()) {
+      throw std::runtime_error("empty key or value in parameter file at line " +
+                               std::to_string(line_number));
+    }
+    if (value.size() >= 2 &&
+        ((value.front() == '"' && value.back() == '"') ||
+         (value.front() == '\'' && value.back() == '\''))) {
+      value = value.substr(1, value.size() - 2);
+    }
+    auto& values = sections.at(section);
+    if (!values.emplace(key, value).second) {
+      throw std::runtime_error("duplicate parameter '" + key + "' in [" +
+                               section + "]");
+    }
+  }
+  if (!input.eof()) {
+    throw std::runtime_error("failed while reading parameter file: " + path);
+  }
+  return sections;
+}
+
+std::string required_parameter(
+    const std::map<std::string, std::map<std::string, std::string>>& sections,
+    const std::string& section, const std::string& key) {
+  const auto section_it = sections.find(section);
+  if (section_it == sections.end()) {
+    throw std::runtime_error("parameter file is missing [" + section + "]");
+  }
+  const auto value_it = section_it->second.find(key);
+  if (value_it == section_it->second.end()) {
+    throw std::runtime_error("parameter file is missing '" + key + "' in [" +
+                             section + "]");
+  }
+  return value_it->second;
+}
+
+std::vector<std::string> split_parameter_list(const std::string& value,
+                                              const std::string& name) {
+  std::vector<std::string> result;
+  std::stringstream stream(value);
+  std::string item;
+  while (std::getline(stream, item, ',')) {
+    item = trim(item);
+    if (item.empty()) {
+      throw std::runtime_error(name + " must be a comma-separated list");
+    }
+    result.push_back(item);
+  }
+  if (result.empty()) {
+    throw std::runtime_error(name + " must not be empty");
+  }
+  return result;
+}
+
+std::filesystem::path resolve_parameter_path(const std::string& value,
+                                             const std::string& config_path) {
+  std::filesystem::path resolved(value);
+  if (resolved.is_relative()) {
+    resolved = std::filesystem::path(config_path).parent_path() / resolved;
+  }
+  return resolved.lexically_normal();
+}
+
+Options parse_command_line_options(int argc, char** argv) {
   Options options;
   for (int i = 1; i < argc; ++i) {
     const std::string key(argv[i]);
@@ -497,6 +611,136 @@ Options parse_options(int argc, char** argv) {
         "analytical input requires --image-bounds and --ray-bounds");
   }
   return options;
+}
+
+Options parse_parameter_file(const std::string& path) {
+  const auto sections = read_parameter_file(path);
+  const std::map<std::string, std::vector<std::string>> allowed{
+      {"model", {"input"}},
+      {"output", {"path"}},
+      {"physics", {"n0", "temperature0", "length0"}},
+      {"spectrum", {"frequency_min_hz", "frequency_max_hz",
+                    "frequency_count"}},
+      {"rays", {"ray_bounds", "ray_samples"}},
+      {"screen", {"image_bounds", "image_resolution", "view_theta_deg",
+                  "view_phi_deg"}},
+      {"integration", {"relative_intensity_threshold",
+                       "adaptive_longitudinal", "integration_tolerance"}},
+  };
+  for (const auto& section : sections) {
+    const auto allowed_section = allowed.find(section.first);
+    if (allowed_section == allowed.end()) {
+      throw std::runtime_error("unknown parameter section [" +
+                               section.first + "]");
+    }
+    for (const auto& parameter : section.second) {
+      if (std::find(allowed_section->second.begin(),
+                    allowed_section->second.end(), parameter.first) ==
+          allowed_section->second.end()) {
+        throw std::runtime_error("unknown parameter '" + parameter.first +
+                                 "' in [" + section.first + "]");
+      }
+    }
+  }
+
+  std::vector<std::string> arguments{
+      "rff-transfer",
+      "--input",
+      resolve_parameter_path(required_parameter(sections, "model", "input"),
+                             path)
+          .string(),
+      "--output",
+      resolve_parameter_path(required_parameter(sections, "output", "path"),
+                             path)
+          .string(),
+      "--n0",
+      required_parameter(sections, "physics", "n0"),
+      "--temperature0",
+      required_parameter(sections, "physics", "temperature0"),
+      "--length0",
+      required_parameter(sections, "physics", "length0"),
+      "--frequency-min-hz",
+      required_parameter(sections, "spectrum", "frequency_min_hz"),
+      "--frequency-max-hz",
+      required_parameter(sections, "spectrum", "frequency_max_hz"),
+  };
+  const auto append_list = [&](const std::string& section,
+                               const std::string& key,
+                               const std::string& option) {
+    const std::vector<std::string> values = split_parameter_list(
+        required_parameter(sections, section, key), section + "." + key);
+    arguments.push_back(option);
+    arguments.insert(arguments.end(), values.begin(), values.end());
+  };
+  append_list("screen", "image_bounds", "--image-bounds");
+  const auto screen_parameters = sections.find("screen");
+  if (screen_parameters != sections.end() &&
+      screen_parameters->second.count("image_resolution") != 0) {
+    append_list("screen", "image_resolution", "--image-resolution");
+  }
+  append_list("rays", "ray_bounds", "--ray-bounds");
+
+  const auto append_optional_scalar =
+      [&](const std::string& section, const std::string& key,
+          const std::string& option) {
+        const auto section_it = sections.find(section);
+        if (section_it == sections.end()) {
+          return;
+        }
+        const auto value_it = section_it->second.find(key);
+        if (value_it != section_it->second.end()) {
+          arguments.push_back(option);
+          arguments.push_back(value_it->second);
+        }
+      };
+  append_optional_scalar("spectrum", "frequency_count", "--frequency-count");
+  append_optional_scalar("rays", "ray_samples", "--ray-samples");
+  append_optional_scalar("screen", "view_theta_deg", "--view-theta-deg");
+  append_optional_scalar("screen", "view_phi_deg", "--view-phi-deg");
+  append_optional_scalar("integration", "relative_intensity_threshold",
+                         "--relative_intensity_threshold");
+  append_optional_scalar("integration", "integration_tolerance",
+                         "--integration-tolerance");
+  const auto integration = sections.find("integration");
+  if (integration != sections.end()) {
+    const auto adaptive = integration->second.find("adaptive_longitudinal");
+    if (adaptive != integration->second.end()) {
+      if (adaptive->second == "true") {
+        arguments.emplace_back("--adaptive-longitudinal");
+      } else if (adaptive->second != "false") {
+        throw std::runtime_error(
+            "integration.adaptive_longitudinal must be true or false");
+      }
+    }
+  }
+  std::vector<char*> argument_pointers;
+  argument_pointers.reserve(arguments.size());
+  for (std::string& argument : arguments) {
+    argument_pointers.push_back(argument.data());
+  }
+  return parse_command_line_options(
+      static_cast<int>(argument_pointers.size()), argument_pointers.data());
+}
+
+Options parse_options(int argc, char** argv) {
+  if (argc == 2 && (std::string(argv[1]) == "--help" ||
+                    std::string(argv[1]) == "-h")) {
+    usage(std::cout);
+    std::exit(0);
+  }
+  if (argc == 3 &&
+      (std::string(argv[1]) == "--config" ||
+       std::string(argv[1]) == "--input-meta")) {
+    return parse_parameter_file(argv[2]);
+  }
+  if (argc > 1 &&
+      (std::string(argv[1]) == "--config" ||
+       std::string(argv[1]) == "--input-meta")) {
+    throw std::invalid_argument(
+        "--config accepts one parameter-file path and cannot be combined "
+        "with command-line settings");
+  }
+  return parse_command_line_options(argc, argv);
 }
 
 template <typename T>
@@ -2350,7 +2594,8 @@ AdaptiveRaySamples build_adaptive_ray_samples(
                 segment.sample.ionic_charge,
                 segment.upper - segment.lower,
                 segment.sample.opaque ? 1.0 : 0.0,
-                maximum_remaining_temperature}});
+                maximum_remaining_temperature,
+                segment.lower}});
           if (!segment.sample.opaque &&
               segment.sample.temperature > maximum_remaining_temperature) {
             maximum_remaining_temperature = segment.sample.temperature;
@@ -3105,7 +3350,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         packed_segments.push_back(
             {{segment.sample.temperature, segment.sample.emission_measure,
               segment.sample.ionic_charge, segment.upper - segment.lower, 0.0,
-              maximum_remaining_temperature}});
+              maximum_remaining_temperature, segment.lower}});
         maximum_remaining_temperature =
             std::max(maximum_remaining_temperature,
                      segment.sample.temperature);
@@ -3154,8 +3399,10 @@ AdaptiveRaySamples build_analytical_ray_samples(
   std::vector<std::size_t> host_offsets(ray_count + 1, 0);
   std::vector<Vector3> positions;
   std::vector<double> segment_lengths;
+  std::vector<double> segment_lower_coordinates;
   positions.reserve(maximum_segments);
   segment_lengths.reserve(maximum_segments);
+  segment_lower_coordinates.reserve(maximum_segments);
 
   for (std::size_t ray = 0; ray < ray_count; ++ray) {
     const double u_coordinate = ray_coordinates[ray][0];
@@ -3179,6 +3426,8 @@ AdaptiveRaySamples build_analytical_ray_samples(
                origin.y + image.los.y * s,
                origin.z + image.los.z * s});
           segment_lengths.push_back(segment_length);
+          segment_lower_coordinates.push_back(
+              visible_min + sample * segment_length);
         }
       }
     }
@@ -3235,6 +3484,7 @@ AdaptiveRaySamples build_analytical_ray_samples(
         segment_lengths[i],
         0.0,
         0.0,
+        segment_lower_coordinates[i],
     }};
   }
   for (std::size_t ray = 0; ray < ray_count; ++ray) {
@@ -3357,17 +3607,24 @@ template <typename ImageGeometryType>
 Kokkos::View<double**> compute_adaptive_image(
     const AdaptiveRaySamples& samples, const ImageGeometryType& view,
     const double frequency, const double length_scale_cm,
-    const double relative_intensity_threshold) {
+    const double relative_intensity_threshold,
+    StopLocationView stop_locations = {}) {
   Kokkos::View<double**> image("adaptive_intensity_image", view.nx, view.ny);
   const double prefactor =
       kFreeFreeCoefficient / (frequency * frequency * frequency);
   const std::size_t image_ny = view.ny;
+  const bool record_stop_locations =
+      stop_locations.extent(0) == view.nx * view.ny;
+  const double no_stop_location = std::numeric_limits<double>::quiet_NaN();
 
   Kokkos::parallel_for(
       "adaptive_free_free_ray_transfer",
       Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>(
           0, view.nx * view.ny),
       KOKKOS_LAMBDA(const std::size_t pixel) {
+        if (record_stop_locations) {
+          stop_locations(pixel) = no_stop_location;
+        }
         const std::size_t i = pixel / image_ny;
         const std::size_t j = pixel % image_ny;
         const std::size_t begin = samples.offsets(pixel);
@@ -3410,6 +3667,9 @@ Kokkos::View<double**> compute_adaptive_image(
           if (Kokkos::exp(-foreground_optical_depth) *
                   remaining_source_bound <
               relative_intensity_threshold * intensity) {
+            if (record_stop_locations) {
+              stop_locations(pixel) = samples.segments(segment, 6);
+            }
             break;
           }
         }
@@ -3438,6 +3698,134 @@ void create_output_parent_directories(const std::string& path) {
   if (!parent.empty()) {
     std::filesystem::create_directories(parent);
   }
+}
+
+void write_stop_surface_vtk(const std::string& path,
+                            const ImageGeometry& image,
+                            const double frequency,
+                            const std::vector<double>& stop_coordinates) {
+  const std::size_t ray_count = image.nx * image.ny;
+  if (stop_coordinates.size() != ray_count) {
+    throw std::runtime_error(
+        "stop-location array does not match the image resolution");
+  }
+  const std::size_t missing_index = std::numeric_limits<std::size_t>::max();
+  std::vector<std::size_t> point_for_ray(ray_count, missing_index);
+  std::vector<Vector3> points;
+  std::vector<double> stop_values;
+  std::vector<double> u_values;
+  std::vector<double> v_values;
+  points.reserve(ray_count);
+  stop_values.reserve(ray_count);
+  u_values.reserve(ray_count);
+  v_values.reserve(ray_count);
+  for (std::size_t i = 0; i < image.nx; ++i) {
+    for (std::size_t j = 0; j < image.ny; ++j) {
+      const std::size_t ray = i * image.ny + j;
+      const double s = stop_coordinates[ray];
+      if (!std::isfinite(s)) {
+        continue;
+      }
+      const double u = image.u_min + (static_cast<double>(i) + 0.5) * image.du;
+      const double v = image.v_min + (static_cast<double>(j) + 0.5) * image.dv;
+      point_for_ray[ray] = points.size();
+      points.push_back({
+          image.u.x * u + image.v.x * v + image.los.x * s,
+          image.u.y * u + image.v.y * v + image.los.y * s,
+          image.u.z * u + image.v.z * v + image.los.z * s,
+      });
+      stop_values.push_back(s);
+      u_values.push_back(u);
+      v_values.push_back(v);
+    }
+  }
+
+  std::vector<std::vector<std::size_t>> polygons;
+  if (image.nx > 1 && image.ny > 1) {
+    for (std::size_t i = 0; i + 1 < image.nx; ++i) {
+      for (std::size_t j = 0; j + 1 < image.ny; ++j) {
+        const std::array<std::size_t, 4> corners{{
+            i * image.ny + j,
+            (i + 1) * image.ny + j,
+            (i + 1) * image.ny + j + 1,
+            i * image.ny + j + 1,
+        }};
+        std::vector<std::size_t> polygon;
+        polygon.reserve(4);
+        for (const std::size_t corner : corners) {
+          if (point_for_ray[corner] != missing_index) {
+            polygon.push_back(point_for_ray[corner]);
+          }
+        }
+        if (polygon.size() >= 3) {
+          polygons.push_back(std::move(polygon));
+        }
+      }
+    }
+  }
+
+  create_output_parent_directories(path);
+  std::ofstream out(path);
+  if (!out) {
+    throw std::runtime_error("cannot open VTK stop surface: " + path);
+  }
+  out << std::setprecision(17);
+  out << "# vtk DataFile Version 3.0\n";
+  out << "rff-transfer background cutoff surface; frequency_hz="
+      << frequency << '\n';
+  out << "ASCII\n";
+  out << "DATASET POLYDATA\n";
+  out << "POINTS " << points.size() << " double\n";
+  for (const Vector3& point : points) {
+    out << point.x << ' ' << point.y << ' ' << point.z << '\n';
+  }
+  std::size_t polygon_size = 0;
+  for (const auto& polygon : polygons) {
+    polygon_size += polygon.size() + 1;
+  }
+  out << "POLYGONS " << polygons.size() << ' ' << polygon_size << '\n';
+  for (const auto& polygon : polygons) {
+    out << polygon.size();
+    for (const std::size_t index : polygon) {
+      out << ' ' << index;
+    }
+    out << '\n';
+  }
+  if (!points.empty()) {
+    out << "POINT_DATA " << points.size() << '\n';
+    out << "SCALARS stop_s_R0 double 1\n";
+    out << "LOOKUP_TABLE default\n";
+    for (const double value : stop_values) {
+      out << value << '\n';
+    }
+    out << "SCALARS reference_frequency_hz double 1\n";
+    out << "LOOKUP_TABLE default\n";
+    for (std::size_t point = 0; point < points.size(); ++point) {
+      out << frequency << '\n';
+    }
+    out << "SCALARS screen_u_R0 double 1\n";
+    out << "LOOKUP_TABLE default\n";
+    for (const double value : u_values) {
+      out << value << '\n';
+    }
+    out << "SCALARS screen_v_R0 double 1\n";
+    out << "LOOKUP_TABLE default\n";
+    for (const double value : v_values) {
+      out << value << '\n';
+    }
+  }
+  if (!out) {
+    throw std::runtime_error("failed while writing VTK stop surface: " + path);
+  }
+}
+
+std::string stop_surface_filename(const std::string& spectrum_path,
+                                  const std::size_t frequency_index) {
+  const std::filesystem::path spectrum(spectrum_path);
+  std::ostringstream filename;
+  filename << spectrum.stem().string() << "_stop_surface_" << std::setw(3)
+           << std::setfill('0') << frequency_index << ".vtk";
+  return (spectrum.parent_path() / filename.str()).string();
 }
 
 template <typename ImageGeometryType>
@@ -3562,6 +3950,30 @@ void run_analytical(const Options& options) {
         options.relative_intensity_threshold);
     projected_intensity_areas.push_back(
         integrate_image(intensity_image, image, options.length_scale_cm));
+  }
+  if (options.adaptive_longitudinal) {
+    const std::vector<double> reference_frequencies =
+        adaptive_reference_frequencies(options);
+    for (std::size_t frequency_index = 0;
+         frequency_index < reference_frequencies.size(); ++frequency_index) {
+      const double frequency = reference_frequencies[frequency_index];
+      StopLocationView stop_locations("background_stop_locations",
+                                     image.nx * image.ny);
+      compute_adaptive_image(
+          ray_samples, image, frequency, options.length_scale_cm,
+          options.relative_intensity_threshold, stop_locations);
+      const auto host_stop_locations = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace(), stop_locations);
+      std::vector<double> stop_coordinates(image.nx * image.ny);
+      for (std::size_t ray = 0; ray < stop_coordinates.size(); ++ray) {
+        stop_coordinates[ray] = host_stop_locations(ray);
+      }
+      const std::string surface_path =
+          stop_surface_filename(options.output, frequency_index);
+      write_stop_surface_vtk(surface_path, image, frequency, stop_coordinates);
+      std::cout << "Wrote background cutoff surface to " << surface_path
+                << '\n';
+    }
   }
   write_analytical_spectrum(options.output, frequencies,
                             projected_intensity_areas, image, model, options);

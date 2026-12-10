@@ -39,11 +39,4 @@ opaque_objects = [
         "center": (0, 0, 0),
         "radius": 1.0
     },
-    {
-        "shape": "cylinder",
-        "center": (0, 2, 0),
-        "radius": 0.8,
-        "height": 0.5,
-        "axis": (0, 0, 1)
-    }
 ]

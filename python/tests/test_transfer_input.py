@@ -40,6 +40,20 @@ class TransferInputTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(".rff input is not supported", result.stderr)
 
+    def test_parameter_file_rejects_unknown_sections(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config_path = Path(temporary_directory) / "parameters.ini"
+            config_path.write_text("[unknown]\nvalue = 1\n")
+            result = subprocess.run(
+                [str(TRANSFER_BINARY), "--config", str(config_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown parameter section [unknown]", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

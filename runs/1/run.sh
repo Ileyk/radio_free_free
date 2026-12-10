@@ -46,10 +46,5 @@ finish() {
 trap finish EXIT
 
 run_timed "Compute spectrum" "$REPO_ROOT/build/rff-transfer" \
-  --input "$SCRIPT_DIR/model.py" --output flow-spectrum.csv \
-  --n0 1e9 --temperature0 3e5 --length0 70 \
-  --frequency-min-hz 1e9 --frequency-max-hz 1e12 --frequency-count 100 \
-  --view-theta-deg 53 --view-phi-deg 0 --relative_intensity_threshold 1e-1 \
-  --image-bounds -10 10 -10 10 --ray-bounds -10 10 \
-  --image-resolution 32 32 --ray-samples 32
+  --config "$SCRIPT_DIR/parameters.ini"
 run_timed "Plot spectrum" rff-plot "$SCRIPT_DIR/flow-spectrum.csv"

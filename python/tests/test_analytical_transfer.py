@@ -96,6 +96,60 @@ class AnalyticalTransferTests(unittest.TestCase):
         )
         return values, output_path.read_text()
 
+    def test_parameter_file_configures_transfer_with_relative_paths(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            self.write_model(directory)
+            config_path = directory / "parameters.ini"
+            config_path.write_text(
+                "\n".join(
+                    [
+                        "[model]",
+                        "input = model.py",
+                        "[output]",
+                        "path = spectrum.csv",
+                        "[physics]",
+                        "n0 = 1e5",
+                        "temperature0 = 1e4",
+                        "length0 = 1",
+                        "[spectrum]",
+                        "frequency_min_hz = 1e9",
+                        "frequency_max_hz = 1e10",
+                        "frequency_count = 3",
+                        "[rays]",
+                        "ray_bounds = -1, 1",
+                        "ray_samples = 8",
+                        "[screen]",
+                        "image_bounds = -1, 1, -1, 1",
+                        "image_resolution = 2, 2",
+                        "view_theta_deg = 0",
+                        "view_phi_deg = 0",
+                        "[integration]",
+                        "relative_intensity_threshold = 1e-3",
+                        "adaptive_longitudinal = true",
+                        "integration_tolerance = 1e-3",
+                        "",
+                    ]
+                )
+            )
+            result = subprocess.run(
+                [str(TRANSFER_BINARY), "--config", str(config_path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            output_path = directory / "spectrum.csv"
+            output = read_radio_output(output_path)
+            metadata = output_path.read_text()
+
+        self.assertIn("Wrote 3", result.stdout)
+        self.assertEqual(output.observer_sampling.image_resolution, (2, 2))
+        self.assertEqual(output.observer_sampling.ray_samples, 8)
+        self.assertIn(
+            "# longitudinal_integration: adaptive_refinement",
+            metadata,
+        )
+
     def test_uniform_analytical_transfer_converges_with_sampling(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory)
@@ -136,6 +190,8 @@ class AnalyticalTransferTests(unittest.TestCase):
                 8,
                 ("--adaptive-longitudinal",),
             )
+            surfaces = sorted(directory.glob("adaptive_stop_surface_*.vtk"))
+            surface_contents = [surface.read_text() for surface in surfaces]
 
         np.testing.assert_allclose(adaptive, fixed, rtol=2e-12, atol=0)
         self.assertIn("# longitudinal_integration: adaptive_refinement", metadata)
@@ -143,6 +199,62 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertIn(
             "# adaptive_reference_frequency_spacing_decades: 0.5", metadata
         )
+        self.assertEqual(len(surfaces), 3)
+        self.assertTrue(
+            all("POINTS 0 double" in content for content in surface_contents)
+        )
+
+    def test_adaptive_background_cutoff_writes_a_vtk_surface_per_reference(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model_path = directory / "stratified.py"
+            model_path.write_text(
+                "\n".join(
+                    [
+                        "import numpy as np",
+                        "coordinates = 'cartesian'",
+                        "opaque_objects = []",
+                        "def density(x, y, z):",
+                        "    return 1.0",
+                        "def temperature(x, y, z):",
+                        "    return np.where(z > 0, 1.0, 100.0)",
+                        "def electron_per_baryon(x, y, z):",
+                        "    return 1.0",
+                        "def ion_charge2_per_baryon(x, y, z):",
+                        "    return 1.0",
+                        "",
+                    ]
+                )
+            )
+            _, _ = self.run_transfer(
+                model_path,
+                directory / "cutoff.csv",
+                2,
+                8,
+                (
+                    "--n0",
+                    "1e9",
+                    "--relative_intensity_threshold",
+                    "0.9",
+                    "--adaptive-longitudinal",
+                ),
+                image_bounds=(-1, 1, -1, 1),
+                ray_bounds=(-1, 1),
+            )
+            surfaces = sorted(directory.glob("cutoff_stop_surface_*.vtk"))
+            surface_contents = [surface.read_text() for surface in surfaces]
+
+        self.assertEqual(len(surfaces), 3)
+        for content in surface_contents:
+            self.assertIn("DATASET POLYDATA", content)
+            self.assertIn("POINTS 4 double", content)
+            self.assertIn("POLYGONS 1 5", content)
+            self.assertIn("SCALARS stop_s_R0 double 1", content)
+            self.assertIn("SCALARS reference_frequency_hz double 1", content)
+            stop_values = content.split(
+                "SCALARS stop_s_R0 double 1\nLOOKUP_TABLE default\n", 1
+            )[1].split("SCALARS ", 1)[0].strip().splitlines()
+            self.assertEqual(stop_values, ["0", "0", "0", "0"])
 
     def test_adaptive_refinement_recovers_a_thin_emitting_layer(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

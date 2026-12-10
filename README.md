@@ -111,13 +111,20 @@ profiles directly, without creating a Cartesian flow grid or an occultation
 mask. Only use Python files you trust:
 
 ```sh
-rff-transfer --input runs/1/model.py --output runs/1/flow-spectrum.csv \
-  --n0 1e9 --temperature0 3e5 --length0 70 \
-  --frequency-min-hz 1e9 --frequency-max-hz 1e12 --frequency-count 100 \
-  --view-theta-deg 53 --view-phi-deg 0 \
-  --image-bounds -10 10 -10 10 --ray-bounds -10 10 \
-  --image-resolution 96 96 --ray-samples 128
+rff-transfer --config runs/1/parameters.ini
 ```
+
+The INI-style parameter file groups settings by section: `[model]` (`input`),
+`[output]` (`path`), `[physics]` (`n0`, `temperature0`, `length0`),
+`[spectrum]` (`frequency_min_hz`, `frequency_max_hz`, `frequency_count`),
+`[rays]` (`ray_bounds`, `ray_samples`), `[screen]` (`image_bounds`,
+`image_resolution`, `view_theta_deg`, `view_phi_deg`), and `[integration]`
+(`relative_intensity_threshold`, `adaptive_longitudinal`,
+`integration_tolerance`). Bounds and resolutions are comma-separated lists.
+Model and output paths are resolved relative to the parameter file, so a
+configuration can be run from any working directory. Unknown sections or keys
+are rejected. `--input-meta` is an alias for `--config`; the equivalent
+individual command-line options remain available for one-off runs.
 
 The file defines a `coordinates` string (`"cartesian"`, `"cylindrical"`, or
 `"spherical"`) and vectorized
@@ -318,6 +325,17 @@ same error budget. Opaque surfaces are intersected analytically before
 refinement, so only visible material is sampled. The adaptive tolerance
 controls longitudinal sampling; image-plane resolution remains independently
 controlled by `--image-resolution`.
+
+When adaptive integration is enabled, `rff-transfer` also writes one legacy
+VTK `POLYDATA` stop surface per reference frequency beside the spectrum CSV:
+`<spectrum-stem>_stop_surface_000.vtk`, and so on. Each vertex is the 3D
+location where that ray's transfer stopped because the foreground-transmitted
+background bound fell below `relative_intensity_threshold` times the
+accumulated intensity. Neighboring valid ray points are connected into
+triangles or quads; absent stop points leave holes, and a frequency with no
+stopped rays produces an empty VTK surface. coordinates and the `stop_s_R0`, `screen_u_R0`, and `screen_v_R0` point scalars
+are in units of `R0`; `reference_frequency_hz` identifies the sampling
+frequency. These files can be opened directly in VisIt.
 
 Hydrodynamical quantities are evaluated in batches on the host and cached
 during ray construction; frequency-dependent transfer runs on the selected
