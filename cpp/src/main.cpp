@@ -1147,7 +1147,6 @@ void evaluate_python_field(PyObject* numpy, PyObject* float64,
   if (field_name == "temperature") category = 3;
   else if (field_name == "electron_per_baryon") category = 4;
   else if (field_name == "ion_charge2_per_baryon") category = 5;
-  rff_profile::ScopedCategoryTimer timer(profiler, category);
   if (profiler) {
     ++profiler->counters.python_field_calls;
     if (field_name == "density") ++profiler->counters.density_function_calls;
@@ -1156,8 +1155,20 @@ void evaluate_python_field(PyObject* numpy, PyObject* float64,
     if (field_name == "ion_charge2_per_baryon") ++profiler->counters.ion_abundance_function_calls;
     ++profiler->analytical_stages[static_cast<std::size_t>(stage)].python_field_calls;
   }
+  const auto function_start =
+      profiler && profiler->detail
+          ? std::chrono::steady_clock::now()
+          : std::chrono::steady_clock::time_point{};
   PyObjectRef value(PyObject_CallFunctionObjArgs(function, arg1, arg2, arg3,
                                                  nullptr));
+  if (profiler && profiler->detail) {
+    profiler->record_category(
+        category,
+        static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - function_start)
+                .count()));
+  }
   if (value.get() == nullptr) {
     throw_python_error("evaluating " + field_name + "()");
   }
@@ -1426,7 +1437,10 @@ void AnalyticalModel::evaluate(
     std::vector<double>& ion_charge2_values,
     rff_profile::LongitudinalProfiler* profiler,
     rff_profile::AnalyticalStage stage) const {
-  rff_profile::ScopedCategoryTimer coordinate_timer(profiler, 0);
+  const auto coordinate_start =
+      profiler && profiler->detail
+          ? std::chrono::steady_clock::now()
+          : std::chrono::steady_clock::time_point{};
   std::array<std::vector<double>, 3> coordinates_values;
   for (auto& values : coordinates_values) {
     values.reserve(positions.size());
@@ -1454,6 +1468,14 @@ void AnalyticalModel::evaluate(
             std::atan2(cylindrical_radius, position.z));
         coordinates_values[2].push_back(azimuth);
       }
+    }
+    if (profiler && profiler->detail) {
+      profiler->record_category(
+          0,
+          static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - coordinate_start)
+                  .count()));
     }
   }
   PyObjectRef arg1(numpy_array_from_vector(
@@ -2805,7 +2827,6 @@ std::vector<FlowSample> evaluate_analytical_samples(
     profiler->record_analytical_request(stage, positions.size());
   }
   rff_profile::ScopedAnalyticalTimer analytical_timer(profiler, stage);
-  rff_profile::ScopedCategoryTimer normalization_timer(profiler, 8);
   std::vector<double> density_values;
   std::vector<double> temperature_values;
   std::vector<double> electron_values;
@@ -2821,6 +2842,10 @@ std::vector<FlowSample> evaluate_analytical_samples(
   }
 
   std::vector<FlowSample> samples(positions.size());
+  const auto normalization_start =
+      profiler && profiler->detail
+          ? std::chrono::steady_clock::now()
+          : std::chrono::steady_clock::time_point{};
   for (std::size_t i = 0; i < positions.size(); ++i) {
     const double density_ratio = density_values[i];
     const double temperature_ratio = temperature_values[i];
@@ -2856,6 +2881,14 @@ std::vector<FlowSample> evaluate_analytical_samples(
           "analytical flow values overflow physical normalization");
     }
     samples[i] = {temperature, emission_measure, ionic_charge, false};
+  }
+  if (profiler && profiler->detail) {
+    profiler->record_category(
+        8,
+        static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - normalization_start)
+                .count()));
   }
   return samples;
 }
@@ -3046,18 +3079,18 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
       next.reserve(compressed[ray].size());
       std::size_t segment = 0;
       while (segment < compressed[ray].size()) {
-        if (segment > 0 && accepted[ray][segment] &&
-            accepted[ray][segment - 1]) {
-          if (profiler) {
-            ++profiler->counters.overlap_candidates_not_applied;
-            if (profiler->detail) {
-              ++profiler->ray(global_ray_offset + ray)
-                    .overlap_candidates_not_applied;
-            }
-          }
-        }
         if (segment + 1 < compressed[ray].size() &&
             accepted[ray][segment]) {
+          if (segment + 1 < accepted[ray].size() &&
+              accepted[ray][segment + 1]) {
+            if (profiler) {
+              ++profiler->counters.overlap_candidates_not_applied;
+              if (profiler->detail) {
+                ++profiler->ray(global_ray_offset + ray)
+                      .overlap_candidates_not_applied;
+              }
+            }
+          }
           if (profiler) {
             ++profiler->counters.mergers_applied;
             if (profiler->detail) {
@@ -3170,8 +3203,6 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           Kokkos::HostSpace(), single_ray.offsets);
       const std::size_t segment_count = host_offsets_view(1);
       if (profiler) {
-        profiler->counters.individual_segment_view_allocations++;
-        profiler->counters.individual_offset_view_allocations++;
         profiler->counters.host_mirror_creation_requests += 2;
         profiler->counters.mirror_view_and_copy_calls += 2;
         profiler->counters.maximum_individual_ray_segments =
@@ -3208,8 +3239,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         "adaptive_analytical_ray_segments", packed_segments.size(),
         kAdaptiveSegmentFieldCount);
     if (profiler) {
-      ++profiler->counters.global_segment_view_allocations;
-      ++profiler->counters.global_offset_view_allocations;
+       ++profiler->counters.global_segment_view_allocations;
       ++profiler->counters.host_mirror_creation_requests;
       profiler->counters.logical_payload_bytes +=
           packed_segments.size() * kAdaptiveSegmentFieldCount * sizeof(double);
@@ -3229,7 +3259,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     RayOffsetView device_offsets("adaptive_analytical_ray_offsets",
                                  ray_count + 1);
     if (profiler) {
-      ++profiler->counters.global_offset_view_allocations;
+       ++profiler->counters.global_offset_view_allocations;
       ++profiler->counters.host_mirror_creation_requests;
       profiler->counters.logical_payload_bytes +=
           (ray_count + 1) * sizeof(std::size_t);
@@ -3248,13 +3278,6 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
                   .count()));
     }
     if (profiler) ++profiler->counters.deep_copy_calls;
-     if (profiler && profiler->detail) {
-       profiler->ray(global_ray_offset).milliseconds_ns =
-           static_cast<std::uint64_t>(
-               std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   std::chrono::steady_clock::now() - ray_construction_start)
-                   .count());
-     }
     if (top_level && profiler) profiler->end_total();
     return {device_segments, device_offsets};
   }
@@ -3274,6 +3297,8 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
 
   std::size_t pilot_subdivisions = 1;
   while (true) {
+    visible_ray_ids.clear();
+    const bool first_pilot_attempt = pilot_subdivisions == 1;
     if (options.ray_samples >
         kMaximumAdaptiveSegmentsPerRay / pilot_subdivisions) {
       throw std::runtime_error(
@@ -3304,10 +3329,12 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           state.origin, image.los, model.opaque_objects, domain_min,
           domain_max, state.visible_min);
       if (!state.visible) {
-        if (profiler) ++profiler->counters.occulted_rays;
+        if (profiler && first_pilot_attempt) {
+          ++profiler->counters.occulted_rays;
+        }
         continue;
       }
-      if (profiler) {
+      if (profiler && first_pilot_attempt) {
         ++profiler->counters.visible_rays;
         if (profiler->detail) {
           profiler->ray(global_ray_offset + ray).visible = 1;
@@ -3666,14 +3693,6 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
                  : std::chrono::steady_clock::time_point{};
     for (int iteration = 0; iteration <= kMaximumAdaptiveDepth; ++iteration) {
       if (profiler) ++profiler->counters.reference_verification_iterations;
-      if (profiler) {
-        for (std::size_t ray = 0; ray < ray_count; ++ray) {
-          if (profiler->detail) {
-            ++profiler->ray(global_ray_offset + ray)
-                 .reference_verification_iterations;
-          }
-        }
-      }
       std::vector<std::vector<std::vector<AdaptiveContext>>> contexts(
           ray_count);
       std::vector<Vector3> verification_positions;
@@ -3781,12 +3800,11 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           local_refinement[probe.ray][probe.segment] = true;
           ray_needs_refinement[probe.ray] = true;
           if (profiler) {
-            profiler->counters.reference_segments_subdivided += 2;
+            profiler->counters.reference_segments_subdivided += 1;
             if (profiler->detail) {
               profiler->ray(global_ray_offset + probe.ray)
-                  .reference_segments_subdivided += 2;
+                  .reference_segments_subdivided += 1;
             }
-            ++profiler->counters.rays_requiring_local_refinement;
           }
           verified_segments[probe.ray].push_back(
               {segment.lower,
@@ -3830,6 +3848,12 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
 
       bool all_rays_converged = true;
       for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        if (profiler &&
+            std::any_of(local_refinement[ray].begin(),
+                        local_refinement[ray].end(),
+                        [](const bool value) { return value; })) {
+          ++profiler->counters.rays_requiring_local_refinement;
+        }
         if (!ray_needs_refinement[ray]) {
           continue;
         }
@@ -3843,7 +3867,12 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
                          [](const bool value) { return value; })) {
           if (profiler) {
             ++profiler->counters.full_probe_refinement_iterations;
+            profiler->counters.reference_segments_subdivided +=
+                rays[ray].segments.size();
             if (profiler->detail) {
+              profiler->ray(global_ray_offset + ray)
+                  .reference_segments_subdivided +=
+                  rays[ray].segments.size();
               profiler->ray(global_ray_offset + ray)
                   .reference_verification_iterations++;
             }
@@ -3925,7 +3954,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         "adaptive_analytical_ray_segments", packed_segments.size(),
         kAdaptiveSegmentFieldCount);
     if (profiler) {
-      ++profiler->counters.global_segment_view_allocations;
+      ++profiler->counters.individual_segment_view_allocations;
       ++profiler->counters.host_mirror_creation_requests;
       profiler->counters.logical_payload_bytes +=
           packed_segments.size() * kAdaptiveSegmentFieldCount * sizeof(double);
@@ -3940,9 +3969,16 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
       }
     }
     Kokkos::deep_copy(device_segments, host_segments);
+    if (profiler) ++profiler->counters.deep_copy_calls;
 
     RayOffsetView device_offsets("adaptive_analytical_ray_offsets",
                                  ray_count + 1);
+    if (profiler) {
+      ++profiler->counters.individual_offset_view_allocations;
+      ++profiler->counters.host_mirror_creation_requests;
+      profiler->counters.logical_payload_bytes +=
+          (ray_count + 1) * sizeof(std::size_t);
+    }
     auto host_offsets_view = Kokkos::create_mirror_view(device_offsets);
     for (std::size_t i = 0; i < host_offsets.size(); ++i) {
       host_offsets_view(i) = host_offsets[i];
@@ -4549,13 +4585,29 @@ void run_analytical(const Options& options) {
         "," + std::to_string(image.v_min) + "," + std::to_string(image.v_max);
     profiler_context->initial_ray_samples = options.ray_samples;
     profiler_context->integration_tolerance =
-        std::to_string(options.integration_tolerance);
+        [] (double value) {
+          std::ostringstream stream;
+          stream << std::setprecision(17) << value;
+          return stream.str();
+        }(options.integration_tolerance);
     profiler_context->number_density_scale =
-        std::to_string(options.number_density_scale);
+        [] (double value) {
+          std::ostringstream stream;
+          stream << std::setprecision(17) << value;
+          return stream.str();
+        }(options.number_density_scale);
     profiler_context->temperature_scale =
-        std::to_string(options.temperature_scale);
+        [] (double value) {
+          std::ostringstream stream;
+          stream << std::setprecision(17) << value;
+          return stream.str();
+        }(options.temperature_scale);
     profiler_context->length_scale_cm =
-        std::to_string(options.length_scale_cm);
+        [] (double value) {
+          std::ostringstream stream;
+          stream << std::setprecision(17) << value;
+          return stream.str();
+        }(options.length_scale_cm);
     profiler_context->model_identifier = model.filename;
     profiler_context->kokkos_backend =
         Kokkos::DefaultExecutionSpace::name();
@@ -4563,8 +4615,9 @@ void run_analytical(const Options& options) {
         adaptive_reference_frequencies(options);
     for (std::size_t i = 0; i < profile_reference_frequencies.size(); ++i) {
       if (i > 0) profiler_context->reference_frequencies += ",";
-      profiler_context->reference_frequencies +=
-          std::to_string(profile_reference_frequencies[i]);
+      std::ostringstream stream;
+      stream << std::setprecision(17) << profile_reference_frequencies[i];
+      profiler_context->reference_frequencies += stream.str();
     }
   }
   const AdaptiveRaySamples ray_samples = build_analytical_ray_samples(

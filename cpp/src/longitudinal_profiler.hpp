@@ -4,10 +4,26 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace rff_profile {
+
+inline std::string csv_escape(const std::string& value) {
+  bool quote = value.find_first_of(",\"\r\n") != std::string::npos;
+  if (!quote) return value;
+  std::string escaped;
+  escaped.reserve(value.size() + 2);
+  escaped.push_back('"');
+  for (char ch : value) {
+    if (ch == '"') escaped.push_back('"');
+    escaped.push_back(ch);
+  }
+  escaped.push_back('"');
+  return escaped;
+}
 
 enum class Stage : std::size_t {
   RayGeometry = 0,
@@ -292,21 +308,26 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
   if (!out) {
     throw std::runtime_error("cannot open longitudinal profiling report: " + path);
   }
+  out << std::setprecision(17);
   out << "section,key,ray,value\n";
   out << "metadata,detailed,all," << (detail ? 1 : 0) << '\n';
   out << "metadata,schema_version,all,2\n";
   out << "metadata,time_unit,all,nanoseconds\n";
-  out << "metadata,image_resolution,all," << image_resolution << '\n';
-  out << "metadata,ray_bounds,all," << ray_bounds << '\n';
-  out << "metadata,image_bounds,all," << image_bounds << '\n';
+  out << "metadata,image_resolution,all,"
+      << csv_escape(image_resolution) << '\n';
+  out << "metadata,ray_bounds,all," << csv_escape(ray_bounds) << '\n';
+  out << "metadata,image_bounds,all," << csv_escape(image_bounds) << '\n';
   out << "metadata,initial_ray_samples,all," << initial_ray_samples << '\n';
   out << "metadata,integration_tolerance,all," << integration_tolerance << '\n';
   out << "metadata,n0,all," << number_density_scale << '\n';
   out << "metadata,temperature0,all," << temperature_scale << '\n';
   out << "metadata,length0_cm,all," << length_scale_cm << '\n';
-  out << "metadata,reference_frequencies,all," << reference_frequencies << '\n';
-  out << "metadata,model_identifier,all," << model_identifier << '\n';
-  out << "metadata,kokkos_backend,all," << kokkos_backend << '\n';
+  out << "metadata,reference_frequencies,all,"
+      << csv_escape(reference_frequencies) << '\n';
+  out << "metadata,model_identifier,all,"
+      << csv_escape(model_identifier) << '\n';
+  out << "metadata,kokkos_backend,all,"
+      << csv_escape(kokkos_backend) << '\n';
   out << "timing,total_seconds_ns,all," << total_seconds_ns << '\n';
 
 #define RFF_PROFILE_COUNTER(name) \
@@ -439,6 +460,11 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
   const std::uint64_t unattributed =
       stage_sum < total_seconds_ns ? total_seconds_ns - stage_sum : 0;
   out << "timing,unattributed_seconds_ns,all," << unattributed << '\n';
+  const std::int64_t residual =
+      static_cast<std::int64_t>(total_seconds_ns) -
+      static_cast<std::int64_t>(stage_sum);
+  out << "timing,stage_timing_residual_seconds_ns,all,"
+      << residual << '\n';
   static const char* category_names[] = {
       "coordinate_transformation",
       "python_coordinate_array_creation",

@@ -160,7 +160,7 @@ class AnalyticalTransferTests(unittest.TestCase):
             directory = Path(temporary_directory)
             model_path = self.write_model(directory)
             report_path = directory / "profiling.csv"
-            _, metadata = self.run_transfer(
+            detailed_values, metadata = self.run_transfer(
                 model_path,
                 directory / "profiled.csv",
                 2,
@@ -173,7 +173,7 @@ class AnalyticalTransferTests(unittest.TestCase):
                 ),
             )
             ordinary_report_path = directory / "ordinary.csv"
-            self.run_transfer(
+            ordinary_values, _ = self.run_transfer(
                 model_path,
                 directory / "ordinary-profiled.csv",
                 2,
@@ -184,9 +184,19 @@ class AnalyticalTransferTests(unittest.TestCase):
                     str(ordinary_report_path),
                 ),
             )
+            disabled_values, _ = self.run_transfer(
+                model_path,
+                directory / "disabled-profiled.csv",
+                2,
+                4,
+                ("--adaptive-longitudinal",),
+            )
             report = report_path.read_text()
             ordinary_report = ordinary_report_path.read_text()
+            report_rows = list(csv.reader(report.splitlines()))
 
+        np.testing.assert_array_equal(detailed_values, ordinary_values)
+        np.testing.assert_array_equal(detailed_values, disabled_values)
         self.assertIn("rays_submitted", report)
         self.assertIn("inclusive_stage,ray_geometry", report)
         self.assertIn("analytical_stage,initial_pilot", report)
@@ -203,6 +213,43 @@ class AnalyticalTransferTests(unittest.TestCase):
             if line.startswith("operator_purpose,")
         )
         self.assertEqual(purpose_total, 1632)
+        self.assertTrue(all(len(row) == 4 for row in report_rows))
+        self.assertIn("counter,individual_segment_view_allocations,all,4", report)
+        self.assertIn("counter,individual_offset_view_allocations,all,4", report)
+        self.assertIn("counter,global_segment_view_allocations,all,1", report)
+        self.assertIn("counter,global_offset_view_allocations,all,1", report)
+        self.assertIn("counter,deep_copy_calls,all,10", report)
+        self.assertIn("counter,mirror_view_and_copy_calls,all,8", report)
+        ray0_timing = next(
+            int(line.rsplit(",", 1)[1])
+            for line in report.splitlines()
+            if line.startswith("ray,0,sampling_seconds_ns,")
+        )
+        self.assertGreater(ray0_timing, 0)
+        merger_satisfied = int(
+            next(
+                line.rsplit(",", 1)[1]
+                for line in report.splitlines()
+                if line.startswith("counter,merger_candidates_satisfied,")
+            )
+        )
+        mergers_applied = int(
+            next(
+                line.rsplit(",", 1)[1]
+                for line in report.splitlines()
+                if line.startswith("counter,mergers_applied,")
+            )
+        )
+        overlap_skipped = int(
+            next(
+                line.rsplit(",", 1)[1]
+                for line in report.splitlines()
+                if line.startswith("counter,overlap_candidates_not_applied,")
+            )
+        )
+        self.assertEqual(
+            merger_satisfied, mergers_applied + overlap_skipped
+        )
 
     def test_uniform_analytical_transfer_converges_with_sampling(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -261,6 +308,68 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertTrue(
             all("POINTS 0 double" in content for content in surface_contents)
         )
+
+    def test_pilot_restart_is_profiled_per_ray(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model_path = directory / "thin-layer.py"
+            model_path.write_text(
+                "\n".join(
+                    [
+                        "import numpy as np",
+                        "coordinates = 'cartesian'",
+                        "opaque_objects = []",
+                        "def density(x, y, z):",
+                        "    scaled = (z - 0.25) / 0.15",
+                        "    return np.where(",
+                        "        np.abs(scaled) < 1.0,"
+                        "        (1.0 - scaled**2)**2,"
+                        "        0.0",
+                        "    )",
+                        "def temperature(x, y, z):",
+                        "    return 1.0",
+                        "def electron_per_baryon(x, y, z):",
+                        "    return 1.0",
+                        "def ion_charge2_per_baryon(x, y, z):",
+                        "    return 1.0",
+                        "",
+                    ]
+                )
+            )
+            report_path = directory / "thin-profile.csv"
+            self.run_transfer(
+                model_path,
+                directory / "thin.csv",
+                1,
+                1,
+                (
+                    "--adaptive-longitudinal",
+                    "--longitudinal-profile",
+                    str(report_path),
+                    "--longitudinal-profile-detail",
+                ),
+                image_bounds=(-0.5, 0.5, -0.5, 0.5),
+                ray_bounds=(0.0, 1.0),
+            )
+            report = report_path.read_text()
+
+        self.assertIn("counter,pilot_restarts,all,", report)
+        pilot_restarts = int(
+            next(
+                line.rsplit(",", 1)[1]
+                for line in report.splitlines()
+                if line.startswith("counter,pilot_restarts,")
+            )
+        )
+        ray_restarts = int(
+            next(
+                line.rsplit(",", 1)[1]
+                for line in report.splitlines()
+                if line.startswith("ray,0,pilot_restarts,")
+            )
+        )
+        self.assertGreater(pilot_restarts, 0)
+        self.assertEqual(pilot_restarts, ray_restarts)
 
     def test_fixed_background_cutoff_writes_a_vtk_surface_per_reference(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
