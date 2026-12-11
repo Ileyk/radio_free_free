@@ -161,6 +161,8 @@ class AnalyticalTransferTests(unittest.TestCase):
                 model_path, directory / "fine.csv", 8, 24
             )
             parsed = read_radio_output(directory / "fine.csv")
+            coarse_surfaces = sorted(directory.glob("coarse_stop_surface_*.vtk"))
+            fine_surfaces = sorted(directory.glob("fine_stop_surface_*.vtk"))
 
         np.testing.assert_allclose(fine, coarse, rtol=2e-12, atol=0)
         self.assertIn("# image_resolution: 8,8", metadata)
@@ -174,6 +176,8 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertEqual(parsed.observer_sampling.image_bounds, (-1, 1, -1, 1))
         self.assertEqual(parsed.observer_sampling.ray_samples, 24)
         self.assertEqual(parsed.observer_sampling.ray_bounds, (-1, 1))
+        self.assertGreater(len(coarse_surfaces), 0)
+        self.assertGreater(len(fine_surfaces), 0)
         np.testing.assert_allclose(parsed.projected_intensity_area, fine)
 
     def test_adaptive_uniform_flow_matches_fixed_transfer(self):
@@ -204,7 +208,7 @@ class AnalyticalTransferTests(unittest.TestCase):
             all("POINTS 0 double" in content for content in surface_contents)
         )
 
-    def test_adaptive_background_cutoff_writes_a_vtk_surface_per_reference(self):
+    def test_fixed_background_cutoff_writes_a_vtk_surface_per_reference(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory)
             model_path = directory / "stratified.py"
@@ -236,6 +240,20 @@ class AnalyticalTransferTests(unittest.TestCase):
                     "1e9",
                     "--relative_intensity_threshold",
                     "0.9",
+                ),
+                image_bounds=(-1, 1, -1, 1),
+                ray_bounds=(-1, 1),
+            )
+            _, _ = self.run_transfer(
+                model_path,
+                directory / "adaptive-cutoff.csv",
+                2,
+                8,
+                (
+                    "--n0",
+                    "1e9",
+                    "--relative_intensity_threshold",
+                    "0.9",
                     "--adaptive-longitudinal",
                 ),
                 image_bounds=(-1, 1, -1, 1),
@@ -243,8 +261,12 @@ class AnalyticalTransferTests(unittest.TestCase):
             )
             surfaces = sorted(directory.glob("cutoff_stop_surface_*.vtk"))
             surface_contents = [surface.read_text() for surface in surfaces]
+            adaptive_surfaces = sorted(
+                directory.glob("adaptive-cutoff_stop_surface_*.vtk")
+            )
 
         self.assertEqual(len(surfaces), 3)
+        self.assertEqual(len(adaptive_surfaces), 3)
         for content in surface_contents:
             self.assertIn("DATASET POLYDATA", content)
             self.assertIn("POINTS 4 double", content)
@@ -254,7 +276,7 @@ class AnalyticalTransferTests(unittest.TestCase):
             stop_values = content.split(
                 "SCALARS stop_s_R0 double 1\nLOOKUP_TABLE default\n", 1
             )[1].split("SCALARS ", 1)[0].strip().splitlines()
-            self.assertEqual(stop_values, ["0", "0", "0", "0"])
+            self.assertEqual(set(stop_values), {"0.75"})
 
     def test_adaptive_refinement_recovers_a_thin_emitting_layer(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -312,6 +334,53 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertTrue(np.all(fixed == 0.0))
         self.assertTrue(np.all(adaptive > 0.0))
         np.testing.assert_allclose(adaptive, fine, rtol=2e-2, atol=0)
+
+    def test_adaptive_refinement_is_independent_for_multiple_rays(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model_path = directory / "per-ray.py"
+            model_path.write_text(
+                "\n".join(
+                    [
+                        "import numpy as np",
+                        "coordinates = 'cartesian'",
+                        "opaque_objects = []",
+                        "def density(x, y, z):",
+                        "    scaled = (z - 0.25) / 0.15",
+                        "    return np.where(",
+                        "        np.abs(scaled) < 1.0,"
+                        "        (1.0 - scaled**2)**2,"
+                        "        0.0",
+                        "    )",
+                        "def temperature(x, y, z):",
+                        "    return 1.0",
+                        "def electron_per_baryon(x, y, z):",
+                        "    return 1.0",
+                        "def ion_charge2_per_baryon(x, y, z):",
+                        "    return 1.0",
+                        "",
+                    ]
+                )
+            )
+            fixed, _ = self.run_transfer(
+                model_path,
+                directory / "fixed.csv",
+                4,
+                256,
+                image_bounds=(-0.5, 0.5, -0.5, 0.5),
+                ray_bounds=(0.0, 1.0),
+            )
+            adaptive, _ = self.run_transfer(
+                model_path,
+                directory / "adaptive.csv",
+                4,
+                1,
+                ("--adaptive-longitudinal",),
+                image_bounds=(-0.5, 0.5, -0.5, 0.5),
+                ray_bounds=(0.0, 1.0),
+            )
+
+        np.testing.assert_allclose(adaptive, fixed, rtol=3e-2, atol=0)
 
     def test_adaptive_refinement_starts_at_analytic_opaque_boundary(self):
         sphere = '[{"shape": "sphere", "center": (0, 0, 0), "radius": 0.5}]'

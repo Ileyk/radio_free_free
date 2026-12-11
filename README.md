@@ -321,13 +321,17 @@ physically scaled ray error budget; pilot misses trigger a finer pilot, and
 the refined reference ray is independently checked for convergence. Adjacent
 segments are then tentatively merged using their affine transfer operators;
 the compressed ray is used only if a full-ray verification remains within the
-same error budget. Opaque surfaces are intersected analytically before
-refinement, so only visible material is sampled. The adaptive tolerance
+same error budget. Pilot reconstruction and convergence verification are
+performed independently for each ray, so a missed-emission feature in one ray
+does not restart refinement for other image rays. Opaque surfaces are
+intersected analytically before refinement, so only visible material is
+sampled. The adaptive tolerance
 controls longitudinal sampling; image-plane resolution remains independently
 controlled by `--image-resolution`.
 
-When adaptive integration is enabled, `rff-transfer` also writes one legacy
-VTK `POLYDATA` stop surface per reference frequency beside the spectrum CSV:
+`rff-transfer` also writes one legacy VTK `POLYDATA` stop surface per reference
+frequency beside the spectrum CSV, whether longitudinal integration is
+uniform or adaptive:
 `<spectrum-stem>_stop_surface_000.vtk`, and so on. Each vertex is the 3D
 location where that ray's transfer stopped because the foreground-transmitted
 background bound fell below `relative_intensity_threshold` times the

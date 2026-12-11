@@ -2879,6 +2879,56 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     const std::vector<std::array<double, 2>>& ray_coordinates,
     const std::vector<double>& frequencies) {
   const std::size_t ray_count = ray_coordinates.size();
+  if (ray_count > 1) {
+    std::vector<std::array<double, kAdaptiveSegmentFieldCount>>
+        packed_segments;
+    std::vector<std::size_t> host_offsets(ray_count + 1, 0);
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      const AdaptiveRaySamples single_ray = build_adaptive_analytical_ray_samples(
+          model, image, options, {ray_coordinates[ray]}, frequencies);
+      const auto host_segments = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace(), single_ray.segments);
+      const auto host_offsets_view = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace(), single_ray.offsets);
+      const std::size_t segment_count = host_offsets_view(1);
+      if (segment_count >
+          std::numeric_limits<std::size_t>::max() -
+              packed_segments.size()) {
+        throw std::runtime_error(
+            "adaptive analytical ray segment count overflows");
+      }
+      for (std::size_t segment = 0; segment < segment_count; ++segment) {
+        std::array<double, kAdaptiveSegmentFieldCount> packed;
+        for (std::size_t field = 0;
+             field < kAdaptiveSegmentFieldCount; ++field) {
+          packed[field] = host_segments(segment, field);
+        }
+        packed_segments.push_back(packed);
+      }
+      host_offsets[ray + 1] = packed_segments.size();
+    }
+
+    AdaptiveSegmentView device_segments(
+        "adaptive_analytical_ray_segments", packed_segments.size(),
+        kAdaptiveSegmentFieldCount);
+    auto host_segment_view = Kokkos::create_mirror_view(device_segments);
+    for (std::size_t i = 0; i < packed_segments.size(); ++i) {
+      for (std::size_t field = 0; field < kAdaptiveSegmentFieldCount;
+           ++field) {
+        host_segment_view(i, field) = packed_segments[i][field];
+      }
+    }
+    Kokkos::deep_copy(device_segments, host_segment_view);
+
+    RayOffsetView device_offsets("adaptive_analytical_ray_offsets",
+                                 ray_count + 1);
+    auto host_offset_view = Kokkos::create_mirror_view(device_offsets);
+    for (std::size_t i = 0; i < host_offsets.size(); ++i) {
+      host_offset_view(i) = host_offsets[i];
+    }
+    Kokkos::deep_copy(device_offsets, host_offset_view);
+    return {device_segments, device_offsets};
+  }
   const std::vector<double> image_scales =
       analytical_intensity_scales(options, frequencies);
   const double domain_min = options.ray_bounds[0];
@@ -3918,6 +3968,12 @@ void write_analytical_spectrum(
       << (options.adaptive_longitudinal ? "adaptive_refinement"
                                         : "uniform_midpoint")
       << '\n';
+  const std::string surface_prefix =
+      (std::filesystem::path(options.output).stem().string() +
+       "_stop_surface");
+  out << "# stop_surface_pattern: " << surface_prefix << "_%03d.vtk\n";
+  out << "# stop_surface_reference_frequency_count: "
+      << adaptive_reference_frequencies(options).size() << '\n';
   if (options.adaptive_longitudinal) {
     out << "# integration_tolerance: " << options.integration_tolerance << '\n';
     out << "# adaptive_reference_frequency_spacing_decades: 0.5\n";
@@ -3951,29 +4007,27 @@ void run_analytical(const Options& options) {
     projected_intensity_areas.push_back(
         integrate_image(intensity_image, image, options.length_scale_cm));
   }
-  if (options.adaptive_longitudinal) {
-    const std::vector<double> reference_frequencies =
-        adaptive_reference_frequencies(options);
-    for (std::size_t frequency_index = 0;
-         frequency_index < reference_frequencies.size(); ++frequency_index) {
-      const double frequency = reference_frequencies[frequency_index];
-      StopLocationView stop_locations("background_stop_locations",
-                                     image.nx * image.ny);
-      compute_adaptive_image(
-          ray_samples, image, frequency, options.length_scale_cm,
-          options.relative_intensity_threshold, stop_locations);
-      const auto host_stop_locations = Kokkos::create_mirror_view_and_copy(
-          Kokkos::HostSpace(), stop_locations);
-      std::vector<double> stop_coordinates(image.nx * image.ny);
-      for (std::size_t ray = 0; ray < stop_coordinates.size(); ++ray) {
-        stop_coordinates[ray] = host_stop_locations(ray);
-      }
-      const std::string surface_path =
-          stop_surface_filename(options.output, frequency_index);
-      write_stop_surface_vtk(surface_path, image, frequency, stop_coordinates);
-      std::cout << "Wrote background cutoff surface to " << surface_path
-                << '\n';
+  const std::vector<double> reference_frequencies =
+      adaptive_reference_frequencies(options);
+  for (std::size_t frequency_index = 0;
+       frequency_index < reference_frequencies.size(); ++frequency_index) {
+    const double frequency = reference_frequencies[frequency_index];
+    StopLocationView stop_locations("background_stop_locations",
+                                   image.nx * image.ny);
+    compute_adaptive_image(
+        ray_samples, image, frequency, options.length_scale_cm,
+        options.relative_intensity_threshold, stop_locations);
+    const auto host_stop_locations = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), stop_locations);
+    std::vector<double> stop_coordinates(image.nx * image.ny);
+    for (std::size_t ray = 0; ray < stop_coordinates.size(); ++ray) {
+      stop_coordinates[ray] = host_stop_locations(ray);
     }
+    const std::string surface_path =
+        stop_surface_filename(options.output, frequency_index);
+    write_stop_surface_vtk(surface_path, image, frequency, stop_coordinates);
+    std::cout << "Wrote background cutoff surface to " << surface_path
+              << '\n';
   }
   write_analytical_spectrum(options.output, frequencies,
                             projected_intensity_areas, image, model, options);
