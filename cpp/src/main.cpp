@@ -1855,7 +1855,9 @@ SegmentOperator segment_operator(const FlowSample& sample,
   if (profiler) {
     ++profiler->counters.operator_requests;
     ++profiler->counters.operator_constructions;
-    ++profiler->ray(profiler->current_ray).operator_constructions;
+    if (profiler->detail) {
+      ++profiler->ray(profiler->current_ray).operator_constructions;
+    }
     ++profiler->counters.operator_purpose_requests[
         static_cast<std::size_t>(purpose)];
   }
@@ -1898,7 +1900,8 @@ double relative_difference(const double first, const double second) {
 std::vector<std::vector<AdaptiveContext>> build_pilot_contexts(
     const std::vector<FlowSample>& samples,
     const std::vector<double>& frequencies, const double interval_length_cm,
-    const std::vector<double>& image_scales) {
+    const std::vector<double>& image_scales,
+    rff_profile::LongitudinalProfiler* profiler = nullptr) {
   std::vector<std::vector<AdaptiveContext>> contexts(
       samples.size(), std::vector<AdaptiveContext>(frequencies.size()));
   for (std::size_t frequency_index = 0;
@@ -1910,7 +1913,9 @@ std::vector<std::vector<AdaptiveContext>> build_pilot_contexts(
     for (std::size_t i = 0; i < samples.size(); ++i) {
       contexts[i][frequency_index].incoming_intensity = pilot_intensity;
       const SegmentOperator operation =
-          segment_operator(samples[i], frequency, interval_length_cm);
+          segment_operator(samples[i], frequency, interval_length_cm,
+                           profiler,
+                           rff_profile::OperatorPurpose::InitialPilot);
       operations.push_back(operation);
       contexts[i][frequency_index].pilot_interval_source =
           operation.source_contribution;
@@ -1935,7 +1940,10 @@ std::vector<std::vector<AdaptiveContext>> build_pilot_contexts(
 std::vector<std::vector<AdaptiveContext>> build_segment_pilot_contexts(
     const std::vector<AdaptiveSegment>& segments,
     const std::vector<double>& frequencies, const double length_scale_cm,
-    const std::vector<double>& image_scales) {
+    const std::vector<double>& image_scales,
+    rff_profile::LongitudinalProfiler* profiler = nullptr,
+    rff_profile::OperatorPurpose purpose =
+        rff_profile::OperatorPurpose::ReferenceContext) {
   std::vector<std::vector<AdaptiveContext>> contexts(
       segments.size(), std::vector<AdaptiveContext>(frequencies.size()));
   for (std::size_t frequency_index = 0;
@@ -1948,7 +1956,8 @@ std::vector<std::vector<AdaptiveContext>> build_segment_pilot_contexts(
       contexts[i][frequency_index].incoming_intensity = pilot_intensity;
       const SegmentOperator operation = segment_operator(
           segments[i].sample, frequency,
-          (segments[i].upper - segments[i].lower) * length_scale_cm);
+          (segments[i].upper - segments[i].lower) * length_scale_cm,
+          profiler, purpose);
       operations.push_back(operation);
       contexts[i][frequency_index].pilot_interval_source =
           operation.source_contribution;
@@ -1980,7 +1989,11 @@ bool refinement_criteria_pass(
     std::vector<SegmentOperator>& right_operations,
     bool& pilot_missed_emission,
     const bool detect_pilot_missed_emission = true,
-    rff_profile::LongitudinalProfiler* profiler = nullptr) {
+    rff_profile::LongitudinalProfiler* profiler = nullptr,
+    rff_profile::OperatorPurpose coarse_purpose =
+        rff_profile::OperatorPurpose::RefinementCoarse,
+    rff_profile::OperatorPurpose fine_purpose =
+        rff_profile::OperatorPurpose::RefinementFine) {
   bool passes = true;
   left_operations.clear();
   right_operations.clear();
@@ -1994,13 +2007,13 @@ bool refinement_criteria_pass(
     const SegmentOperator coarse =
         segment_operator(center, frequency,
                          interval_length * length_scale_cm, profiler,
-                         rff_profile::OperatorPurpose::RefinementCoarse);
+                         coarse_purpose);
     const SegmentOperator left_half =
         segment_operator(left, frequency, half_length_cm, profiler,
-                         rff_profile::OperatorPurpose::RefinementFine);
+                         fine_purpose);
     const SegmentOperator right_half =
         segment_operator(right, frequency, half_length_cm, profiler,
-                         rff_profile::OperatorPurpose::RefinementFine);
+                         fine_purpose);
     left_operations.push_back(left_half);
     right_operations.push_back(right_half);
 
@@ -2345,7 +2358,12 @@ std::vector<AdaptiveSegment> refine_reference_ray(
 }
 
 double integrate_adaptive_ray(const std::vector<AdaptiveSegment>& segments,
-                              double frequency, double length_scale_cm);
+                              double frequency, double length_scale_cm,
+                              rff_profile::LongitudinalProfiler* profiler =
+                                  nullptr,
+                              rff_profile::OperatorPurpose purpose =
+                                  rff_profile::OperatorPurpose::
+                                      ReferenceRayIntegration);
 
 template <typename Sampler>
 void verify_reference_ray(std::vector<AdaptiveSegment>& segments,
@@ -2459,7 +2477,9 @@ bool merged_operator_matches(const std::vector<AdaptiveSegment>& reference,
                                  contexts,
                              const double total_ray_length_cm,
                              const double length_scale_cm,
-                             const double tolerance) {
+                             const double tolerance,
+                             rff_profile::LongitudinalProfiler* profiler =
+                                 nullptr) {
   const double interval_fraction =
       (reference[end - 1].upper - reference[begin].lower) *
       length_scale_cm / total_ray_length_cm;
@@ -2471,7 +2491,9 @@ bool merged_operator_matches(const std::vector<AdaptiveSegment>& reference,
     for (std::size_t i = begin; i < end; ++i) {
       const SegmentOperator operation = segment_operator(
           reference[i].sample, frequency,
-          (reference[i].upper - reference[i].lower) * length_scale_cm);
+          (reference[i].upper - reference[i].lower) * length_scale_cm,
+          profiler,
+          rff_profile::OperatorPurpose::CompressionExistingSegment);
       reference_source =
           operation.transmission * reference_source +
           operation.source_contribution;
@@ -2479,7 +2501,8 @@ bool merged_operator_matches(const std::vector<AdaptiveSegment>& reference,
     }
     const SegmentOperator candidate_operation = segment_operator(
         candidate.sample, frequency,
-        (candidate.upper - candidate.lower) * length_scale_cm);
+        (candidate.upper - candidate.lower) * length_scale_cm,
+        profiler, rff_profile::OperatorPurpose::CompressionCandidate);
     const AdaptiveContext& incoming =
         contexts[begin][frequency_index];
     const AdaptiveContext& outgoing =
@@ -2545,7 +2568,9 @@ std::vector<AdaptiveSegment> compress_ray_segments(
 
 double integrate_adaptive_ray(const std::vector<AdaptiveSegment>& segments,
                               const double frequency,
-                              const double length_scale_cm) {
+                              const double length_scale_cm,
+                              rff_profile::LongitudinalProfiler* profiler,
+                              rff_profile::OperatorPurpose purpose) {
   double intensity = 0.0;
   double foreground_optical_depth = 0.0;
   for (std::size_t i = segments.size(); i > 0; --i) {
@@ -2555,7 +2580,8 @@ double integrate_adaptive_ray(const std::vector<AdaptiveSegment>& segments,
     }
     const SegmentOperator operation = segment_operator(
         segment.sample, frequency,
-        (segment.upper - segment.lower) * length_scale_cm);
+        (segment.upper - segment.lower) * length_scale_cm,
+        profiler, purpose);
     intensity += Kokkos::exp(-foreground_optical_depth) *
                  operation.source_contribution;
     foreground_optical_depth += operation.optical_depth;
@@ -2895,7 +2921,8 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     const Options& options, const std::vector<AnalyticalAdaptiveRay>& rays,
     const std::vector<double>& frequencies,
     const std::vector<double>& image_scales,
-    rff_profile::LongitudinalProfiler* profiler = nullptr) {
+    rff_profile::LongitudinalProfiler* profiler = nullptr,
+    std::size_t global_ray_offset = 0) {
   const std::size_t ray_count = rays.size();
   const auto compression_start =
       profiler ? std::chrono::steady_clock::now()
@@ -2913,11 +2940,16 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     if (profiler) {
       profiler->counters.reference_segments_before_compression +=
           reference[ray].size();
+      if (profiler->detail) {
+        profiler->ray(global_ray_offset + ray).reference_segments =
+            reference[ray].size();
+      }
     }
     compressed[ray] = reference[ray];
     if (!reference[ray].empty()) {
       reference_contexts[ray] = build_segment_pilot_contexts(
-          reference[ray], frequencies, options.length_scale_cm, image_scales);
+          reference[ray], frequencies, options.length_scale_cm, image_scales,
+          profiler, rff_profile::OperatorPurpose::CompressionContext);
     }
   }
 
@@ -2926,7 +2958,14 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     std::size_t first_segment;
   };
   for (int pass = 0; pass < kMaximumAdaptiveDepth; ++pass) {
-    if (profiler) ++profiler->counters.compression_passes;
+    if (profiler) {
+      ++profiler->counters.compression_passes;
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        if (profiler->detail) {
+          ++profiler->ray(global_ray_offset + ray).compression_passes;
+        }
+      }
+    }
     std::vector<Vector3> positions;
     std::vector<MergeCandidate> candidates;
     std::vector<std::vector<std::vector<AdaptiveContext>>> contexts(
@@ -2940,7 +2979,8 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
         continue;
       }
       contexts[ray] = build_segment_pilot_contexts(
-          segments, frequencies, options.length_scale_cm, image_scales);
+          segments, frequencies, options.length_scale_cm, image_scales,
+          profiler, rff_profile::OperatorPurpose::CompressionContext);
       for (std::size_t first = 0; first + 1 < segments.size(); ++first) {
         if (profiler) ++profiler->counters.adjacent_segment_pairs_considered;
         if (segments[first].sample.opaque ||
@@ -2986,7 +3026,8 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
       if (merged_operator_matches(
               segments, first, first + 2, merged, frequencies,
               contexts[candidate.ray], total_ray_length_cm,
-              options.length_scale_cm, options.integration_tolerance)) {
+              options.length_scale_cm, options.integration_tolerance,
+              profiler)) {
         if (profiler) {
           ++profiler->counters.merger_candidates_satisfied;
         }
@@ -3005,9 +3046,24 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
       next.reserve(compressed[ray].size());
       std::size_t segment = 0;
       while (segment < compressed[ray].size()) {
+        if (segment > 0 && accepted[ray][segment] &&
+            accepted[ray][segment - 1]) {
+          if (profiler) {
+            ++profiler->counters.overlap_candidates_not_applied;
+            if (profiler->detail) {
+              ++profiler->ray(global_ray_offset + ray)
+                    .overlap_candidates_not_applied;
+            }
+          }
+        }
         if (segment + 1 < compressed[ray].size() &&
             accepted[ray][segment]) {
-          if (profiler) ++profiler->counters.mergers_applied;
+          if (profiler) {
+            ++profiler->counters.mergers_applied;
+            if (profiler->detail) {
+              ++profiler->ray(global_ray_offset + ray).mergers_applied;
+            }
+          }
           next.push_back(merged_candidates[ray][segment]);
           segment += 2;
         } else {
@@ -3032,9 +3088,13 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     for (std::size_t frequency = 0; frequency < frequencies.size();
          ++frequency) {
       const double reference_intensity = integrate_adaptive_ray(
-          reference[ray], frequencies[frequency], options.length_scale_cm);
+          reference[ray], frequencies[frequency], options.length_scale_cm,
+          profiler,
+          rff_profile::OperatorPurpose::FinalCompressionReference);
       const double compressed_intensity = integrate_adaptive_ray(
-          compressed[ray], frequencies[frequency], options.length_scale_cm);
+          compressed[ray], frequencies[frequency], options.length_scale_cm,
+          profiler,
+          rff_profile::OperatorPurpose::FinalCompressionCandidate);
       const double budget =
           options.integration_tolerance *
           reference_contexts[ray].front()[frequency].ray_intensity;
@@ -3080,25 +3140,30 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     const std::vector<std::array<double, 2>>& ray_coordinates,
     const std::vector<double>& frequencies,
     rff_profile::LongitudinalProfiler* profiler = nullptr,
-    bool top_level = true) {
+    bool top_level = true,
+    std::size_t global_ray_offset = 0) {
   const std::size_t ray_count = ray_coordinates.size();
-  if (profiler) {
-    profiler->counters.rays_submitted += ray_count;
+  std::vector<std::size_t> visible_ray_ids;
+  if (top_level && profiler) {
+    const std::uint64_t submitted = ray_count;
+    profiler->counters.rays_submitted += submitted;
   }
   if (top_level && profiler) {
     profiler->begin_total();
   }
+  const auto ray_construction_start =
+      profiler && profiler->detail
+          ? std::chrono::steady_clock::now()
+          : std::chrono::steady_clock::time_point{};
   if (ray_count > 1) {
-    const auto global_packing_start =
-        profiler ? std::chrono::steady_clock::now()
-                 : std::chrono::steady_clock::time_point{};
     std::vector<std::array<double, kAdaptiveSegmentFieldCount>>
         packed_segments;
     std::vector<std::size_t> host_offsets(ray_count + 1, 0);
     for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      if (profiler) profiler->current_ray = global_ray_offset + ray;
       const AdaptiveRaySamples single_ray = build_adaptive_analytical_ray_samples(
           model, image, options, {ray_coordinates[ray]}, frequencies,
-          profiler, false);
+          profiler, false, global_ray_offset + ray);
       const auto host_segments = Kokkos::create_mirror_view_and_copy(
           Kokkos::HostSpace(), single_ray.segments);
       const auto host_offsets_view = Kokkos::create_mirror_view_and_copy(
@@ -3130,12 +3195,15 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         packed_segments.push_back(packed);
       }
       host_offsets[ray + 1] = packed_segments.size();
-      if (profiler) {
-        profiler->ray(ray).segments =
+      if (profiler && profiler->detail) {
+        profiler->ray(global_ray_offset + ray).segments =
             host_offsets[ray + 1] - host_offsets[ray];
       }
     }
 
+    const auto global_packing_start =
+        profiler ? std::chrono::steady_clock::now()
+                 : std::chrono::steady_clock::time_point{};
     AdaptiveSegmentView device_segments(
         "adaptive_analytical_ray_segments", packed_segments.size(),
         kAdaptiveSegmentFieldCount);
@@ -3180,6 +3248,13 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
                   .count()));
     }
     if (profiler) ++profiler->counters.deep_copy_calls;
+     if (profiler && profiler->detail) {
+       profiler->ray(global_ray_offset).milliseconds_ns =
+           static_cast<std::uint64_t>(
+               std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now() - ray_construction_start)
+                   .count());
+     }
     if (top_level && profiler) profiler->end_total();
     return {device_segments, device_offsets};
   }
@@ -3199,12 +3274,6 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
 
   std::size_t pilot_subdivisions = 1;
   while (true) {
-    if (profiler) {
-      profiler->counters.pilot_attempts += ray_count;
-      for (std::size_t ray_index = 0; ray_index < ray_count; ++ray_index) {
-        ++profiler->ray(ray_index).pilot_attempts;
-      }
-    }
     if (options.ray_samples >
         kMaximumAdaptiveSegmentsPerRay / pilot_subdivisions) {
       throw std::runtime_error(
@@ -3222,7 +3291,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         ray_count);
     std::vector<Vector3> initial_positions;
     for (std::size_t ray = 0; ray < ray_count; ++ray) {
-      if (profiler) profiler->current_ray = ray;
+      if (profiler) profiler->current_ray = global_ray_offset + ray;
       const double u_coordinate = ray_coordinates[ray][0];
       const double v_coordinate = ray_coordinates[ray][1];
       AnalyticalAdaptiveRay& state = rays[ray];
@@ -3240,8 +3309,11 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
       }
       if (profiler) {
         ++profiler->counters.visible_rays;
-        profiler->ray(ray).visible = 1;
+        if (profiler->detail) {
+          profiler->ray(global_ray_offset + ray).visible = 1;
+        }
       }
+      visible_ray_ids.push_back(global_ray_offset + ray);
 
       for (std::size_t base_index = 0; base_index < options.ray_samples;
            ++base_index) {
@@ -3315,6 +3387,14 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     const auto initial_sampling_start =
         profiler ? std::chrono::steady_clock::now()
                  : std::chrono::steady_clock::time_point{};
+    if (profiler) {
+      profiler->counters.pilot_attempts += visible_ray_ids.size();
+      if (profiler->detail) {
+        for (const std::size_t ray_index : visible_ray_ids) {
+          ++profiler->ray(ray_index).pilot_attempts;
+        }
+      }
+    }
     const std::vector<FlowSample> initial_samples =
         evaluate_analytical_samples(
             model, initial_positions, options, profiler,
@@ -3331,6 +3411,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         profiler ? std::chrono::steady_clock::now()
                  : std::chrono::steady_clock::time_point{};
     bool pilot_missed_emission = false;
+    std::size_t missed_pilot_ray = global_ray_offset + ray_count;
     auto assess_trial = [&](const std::size_t ray_index, const double lower,
                             const double upper, const FlowSample& center,
                             const FlowSample& left, const FlowSample& right,
@@ -3350,7 +3431,9 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           missed_emission, true, profiler);
       if (profiler) {
         ++profiler->counters.refinement_trials;
-        ++profiler->ray(ray_index).refinement_trials;
+        if (profiler->detail) {
+          ++profiler->ray(global_ray_offset + ray_index).refinement_trials;
+        }
         profiler->counters.maximum_refinement_depth =
             std::max(profiler->counters.maximum_refinement_depth,
                      static_cast<std::uint64_t>(depth));
@@ -3358,6 +3441,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
       if (missed_emission) {
         if (profiler) ++profiler->counters.aborted_trials;
         pilot_missed_emission = true;
+        missed_pilot_ray = global_ray_offset + ray_index;
         return;
       }
       const double middle = lower + (upper - lower) * 0.5;
@@ -3555,6 +3639,15 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     }
 
     if (pilot_missed_emission) {
+      if (profiler) {
+        ++profiler->counters.pilot_restarts;
+        ++profiler->counters.pilot_failures;
+        if (missed_pilot_ray < ray_count + global_ray_offset) {
+          if (profiler->detail) {
+            ++profiler->ray(missed_pilot_ray).pilot_restarts;
+          }
+        }
+      }
       const std::size_t maximum_pilot_subdivisions =
           kMaximumAdaptiveSegmentsPerRay / options.ray_samples;
       if (pilot_subdivisions > (maximum_pilot_subdivisions - 1) / 2) {
@@ -3573,6 +3666,14 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
                  : std::chrono::steady_clock::time_point{};
     for (int iteration = 0; iteration <= kMaximumAdaptiveDepth; ++iteration) {
       if (profiler) ++profiler->counters.reference_verification_iterations;
+      if (profiler) {
+        for (std::size_t ray = 0; ray < ray_count; ++ray) {
+          if (profiler->detail) {
+            ++profiler->ray(global_ray_offset + ray)
+                 .reference_verification_iterations;
+          }
+        }
+      }
       std::vector<std::vector<std::vector<AdaptiveContext>>> contexts(
           ray_count);
       std::vector<Vector3> verification_positions;
@@ -3594,7 +3695,8 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           continue;
         }
         contexts[ray] = build_segment_pilot_contexts(
-            segments, frequencies, options.length_scale_cm, image_scales);
+            segments, frequencies, options.length_scale_cm, image_scales,
+            profiler, rff_profile::OperatorPurpose::ReferenceContext);
         for (std::size_t segment = 0; segment < segments.size(); ++segment) {
           const AdaptiveSegment& current = segments[segment];
           const double middle =
@@ -3645,6 +3747,13 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         probe_segments[probe.ray].push_back(
             {segment.lower + (segment.upper - segment.lower) * 0.5,
              segment.upper, right, segment.depth + 1});
+        if (profiler) {
+          profiler->counters.probe_segments_generated += 2;
+          if (profiler->detail) {
+            profiler->ray(global_ray_offset + probe.ray)
+                .probe_segments_generated += 2;
+          }
+        }
         std::vector<SegmentOperator> left_operations;
         std::vector<SegmentOperator> right_operations;
         bool missed_emission = false;
@@ -3655,7 +3764,10 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
             segment.sample, left, right, segment.upper - segment.lower,
             ray_length_cm, options.length_scale_cm, frequencies,
             contexts[probe.ray][probe.segment], options.integration_tolerance,
-            left_operations, right_operations, missed_emission, false);
+            left_operations, right_operations, missed_emission, false,
+            profiler,
+            rff_profile::OperatorPurpose::ReferenceVerificationCoarse,
+            rff_profile::OperatorPurpose::ReferenceVerificationFine);
         if (missed_emission) {
           restart_with_finer_pilot = true;
           break;
@@ -3668,6 +3780,14 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           }
           local_refinement[probe.ray][probe.segment] = true;
           ray_needs_refinement[probe.ray] = true;
+          if (profiler) {
+            profiler->counters.reference_segments_subdivided += 2;
+            if (profiler->detail) {
+              profiler->ray(global_ray_offset + probe.ray)
+                  .reference_segments_subdivided += 2;
+            }
+            ++profiler->counters.rays_requiring_local_refinement;
+          }
           verified_segments[probe.ray].push_back(
               {segment.lower,
                segment.lower + (segment.upper - segment.lower) * 0.5,
@@ -3691,10 +3811,12 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
              ++frequency) {
           const double current_intensity = integrate_adaptive_ray(
               rays[ray].segments, frequencies[frequency],
-              options.length_scale_cm);
+              options.length_scale_cm, profiler,
+              rff_profile::OperatorPurpose::ReferenceRayIntegration);
           const double probe_intensity = integrate_adaptive_ray(
               probe_segments[ray], frequencies[frequency],
-              options.length_scale_cm);
+              options.length_scale_cm, profiler,
+              rff_profile::OperatorPurpose::ProbeRayIntegration);
           if (profiler) ++profiler->counters.global_intensity_comparisons;
           const double budget =
               options.integration_tolerance *
@@ -3719,6 +3841,13 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         if (std::none_of(local_refinement[ray].begin(),
                          local_refinement[ray].end(),
                          [](const bool value) { return value; })) {
+          if (profiler) {
+            ++profiler->counters.full_probe_refinement_iterations;
+            if (profiler->detail) {
+              profiler->ray(global_ray_offset + ray)
+                  .reference_verification_iterations++;
+            }
+          }
           if (probe_segments[ray].size() > kMaximumAdaptiveSegmentsPerRay) {
             throw std::runtime_error(
                 "adaptive longitudinal ray exceeds the segment limit");
@@ -3769,7 +3898,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     }
     const std::vector<std::vector<AdaptiveSegment>> selected_segments =
         compress_analytical_rays(model, image, options, rays, frequencies,
-                                 image_scales, profiler);
+                                 image_scales, profiler, global_ray_offset);
 
     const auto ray_packing_start =
         profiler ? std::chrono::steady_clock::now()
@@ -3828,6 +3957,13 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
                   .count()));
     }
     if (profiler) ++profiler->counters.deep_copy_calls;
+    if (profiler && profiler->detail) {
+      profiler->ray(global_ray_offset).milliseconds_ns =
+          static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - ray_construction_start)
+                  .count());
+    }
     if (top_level && profiler) profiler->end_total();
     return {device_segments, device_offsets};
   }
@@ -4402,6 +4538,35 @@ void run_analytical(const Options& options) {
       options.longitudinal_profile_detail);
   rff_profile::LongitudinalProfiler* profiler_context =
       options.longitudinal_profile_given ? &profiler : nullptr;
+  if (profiler_context) {
+    profiler_context->image_resolution =
+        std::to_string(image.nx) + "x" + std::to_string(image.ny);
+    profiler_context->ray_bounds =
+        std::to_string(options.ray_bounds[0]) + "," +
+        std::to_string(options.ray_bounds[1]);
+    profiler_context->image_bounds =
+        std::to_string(image.u_min) + "," + std::to_string(image.u_max) +
+        "," + std::to_string(image.v_min) + "," + std::to_string(image.v_max);
+    profiler_context->initial_ray_samples = options.ray_samples;
+    profiler_context->integration_tolerance =
+        std::to_string(options.integration_tolerance);
+    profiler_context->number_density_scale =
+        std::to_string(options.number_density_scale);
+    profiler_context->temperature_scale =
+        std::to_string(options.temperature_scale);
+    profiler_context->length_scale_cm =
+        std::to_string(options.length_scale_cm);
+    profiler_context->model_identifier = model.filename;
+    profiler_context->kokkos_backend =
+        Kokkos::DefaultExecutionSpace::name();
+    const std::vector<double> profile_reference_frequencies =
+        adaptive_reference_frequencies(options);
+    for (std::size_t i = 0; i < profile_reference_frequencies.size(); ++i) {
+      if (i > 0) profiler_context->reference_frequencies += ",";
+      profiler_context->reference_frequencies +=
+          std::to_string(profile_reference_frequencies[i]);
+    }
+  }
   const AdaptiveRaySamples ray_samples = build_analytical_ray_samples(
       model, image, options, ray_coordinates,
       profiler_context);

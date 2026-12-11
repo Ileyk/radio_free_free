@@ -172,12 +172,37 @@ class AnalyticalTransferTests(unittest.TestCase):
                     "--longitudinal-profile-detail",
                 ),
             )
+            ordinary_report_path = directory / "ordinary.csv"
+            self.run_transfer(
+                model_path,
+                directory / "ordinary-profiled.csv",
+                2,
+                4,
+                (
+                    "--adaptive-longitudinal",
+                    "--longitudinal-profile",
+                    str(ordinary_report_path),
+                ),
+            )
             report = report_path.read_text()
+            ordinary_report = ordinary_report_path.read_text()
 
         self.assertIn("rays_submitted", report)
         self.assertIn("inclusive_stage,ray_geometry", report)
         self.assertIn("analytical_stage,initial_pilot", report)
         self.assertIn("metadata,detailed,all,1", report)
+        self.assertNotIn("\nray,", ordinary_report)
+        self.assertIn("counter,rays_submitted,all,4", report)
+        self.assertIn("counter,visible_rays,all,4", report)
+        self.assertIn("counter,occulted_rays,all,0", report)
+        self.assertIn("counter,pilot_attempts,all,4", report)
+        self.assertIn("counter,operator_constructions,all,1632", report)
+        purpose_total = sum(
+            int(line.rsplit(",", 1)[1])
+            for line in report.splitlines()
+            if line.startswith("operator_purpose,")
+        )
+        self.assertEqual(purpose_total, 1632)
 
     def test_uniform_analytical_transfer_converges_with_sampling(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

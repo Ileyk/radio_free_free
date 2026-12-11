@@ -35,11 +35,16 @@ enum class OperatorPurpose : std::size_t {
   RefinementCoarse,
   RefinementFine,
   ReferenceContext,
-  ReferenceVerification,
-  ProbeIntegration,
-  CompressionExisting,
+  ReferenceVerificationCoarse,
+  ReferenceVerificationFine,
+  ReferenceRayIntegration,
+  ProbeRayIntegration,
+  CompressionContext,
+  CompressionExistingSegment,
   CompressionCandidate,
   FinalCompressionVerification,
+  FinalCompressionReference,
+  FinalCompressionCandidate,
   Count
 };
 
@@ -157,6 +162,13 @@ struct RayProfile {
   std::uint64_t analytical_points_evaluated = 0;
   std::uint64_t operator_constructions = 0;
   std::uint64_t milliseconds_ns = 0;
+  std::uint64_t reference_verification_iterations = 0;
+  std::uint64_t probe_segments_generated = 0;
+  std::uint64_t reference_segments_subdivided = 0;
+  std::uint64_t reference_segments = 0;
+  std::uint64_t compression_passes = 0;
+  std::uint64_t mergers_applied = 0;
+  std::uint64_t overlap_candidates_not_applied = 0;
 };
 
 class LongitudinalProfiler {
@@ -176,6 +188,17 @@ class LongitudinalProfiler {
   std::uint64_t total_seconds_ns = 0;
   std::uint64_t other_seconds_ns = 0;
   std::size_t current_ray = 0;
+  std::string image_resolution;
+  std::string ray_bounds;
+  std::string image_bounds;
+  std::uint64_t initial_ray_samples = 0;
+  std::string integration_tolerance;
+  std::string number_density_scale;
+  std::string temperature_scale;
+  std::string length_scale_cm;
+  std::string reference_frequencies;
+  std::string model_identifier;
+  std::string kokkos_backend;
 
   std::chrono::steady_clock::time_point total_start;
 
@@ -230,9 +253,11 @@ class LongitudinalProfiler {
     if (count > stats.max_batch) {
       stats.max_batch = count;
     }
-    rays.resize(std::max(rays.size(), current_ray + 1));
-    rays[current_ray].analytical_points_requested += count;
-    rays[current_ray].analytical_points_evaluated += count;
+    if (detail) {
+      rays.resize(std::max(rays.size(), current_ray + 1));
+      rays[current_ray].analytical_points_requested += count;
+      rays[current_ray].analytical_points_evaluated += count;
+    }
   }
 
   RayProfile& ray(std::size_t ray_index) {
@@ -269,6 +294,19 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
   }
   out << "section,key,ray,value\n";
   out << "metadata,detailed,all," << (detail ? 1 : 0) << '\n';
+  out << "metadata,schema_version,all,2\n";
+  out << "metadata,time_unit,all,nanoseconds\n";
+  out << "metadata,image_resolution,all," << image_resolution << '\n';
+  out << "metadata,ray_bounds,all," << ray_bounds << '\n';
+  out << "metadata,image_bounds,all," << image_bounds << '\n';
+  out << "metadata,initial_ray_samples,all," << initial_ray_samples << '\n';
+  out << "metadata,integration_tolerance,all," << integration_tolerance << '\n';
+  out << "metadata,n0,all," << number_density_scale << '\n';
+  out << "metadata,temperature0,all," << temperature_scale << '\n';
+  out << "metadata,length0_cm,all," << length_scale_cm << '\n';
+  out << "metadata,reference_frequencies,all," << reference_frequencies << '\n';
+  out << "metadata,model_identifier,all," << model_identifier << '\n';
+  out << "metadata,kokkos_backend,all," << kokkos_backend << '\n';
   out << "timing,total_seconds_ns,all," << total_seconds_ns << '\n';
 
 #define RFF_PROFILE_COUNTER(name) \
@@ -352,6 +390,27 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
   RFF_PROFILE_COUNTER(total_final_packed_segments);
 #undef RFF_PROFILE_COUNTER
 
+  static const char* operator_purpose_names[] = {
+      "initial_pilot",
+      "refinement_coarse",
+      "refinement_fine",
+      "reference_context",
+      "reference_verification_coarse",
+      "reference_verification_fine",
+      "reference_ray_integration",
+      "probe_ray_integration",
+      "compression_context",
+      "compression_existing_segment",
+      "compression_candidate",
+      "final_compression_verification",
+      "final_compression_reference",
+      "final_compression_candidate"};
+  for (std::size_t i = 0;
+       i < static_cast<std::size_t>(OperatorPurpose::Count); ++i) {
+    out << "operator_purpose," << operator_purpose_names[i] << ",all,"
+        << counters.operator_purpose_requests[i] << '\n';
+  }
+
   const double compression_factor =
       counters.final_retained_segments > 0
           ? static_cast<double>(counters.reference_segments_before_compression) /
@@ -432,12 +491,29 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
     for (const RayProfile& ray_profile : rays) {
       out << "ray," << ray_profile.ray_index << ",pilot_attempts,"
           << ray_profile.pilot_attempts << '\n';
+      out << "ray," << ray_profile.ray_index << ",pilot_restarts,"
+          << ray_profile.pilot_restarts << '\n';
       out << "ray," << ray_profile.ray_index << ",visible,"
           << ray_profile.visible << '\n';
       out << "ray," << ray_profile.ray_index << ",refinement_trials,"
           << ray_profile.refinement_trials << '\n';
+      out << "ray," << ray_profile.ray_index
+          << ",reference_verification_iterations,"
+          << ray_profile.reference_verification_iterations << '\n';
+      out << "ray," << ray_profile.ray_index << ",probe_segments_generated,"
+          << ray_profile.probe_segments_generated << '\n';
+      out << "ray," << ray_profile.ray_index
+          << ",reference_segments_subdivided,"
+          << ray_profile.reference_segments_subdivided << '\n';
       out << "ray," << ray_profile.ray_index << ",segments,"
           << ray_profile.segments << '\n';
+      out << "ray," << ray_profile.ray_index << ",compression_passes,"
+          << ray_profile.compression_passes << '\n';
+      out << "ray," << ray_profile.ray_index << ",mergers_applied,"
+          << ray_profile.mergers_applied << '\n';
+      out << "ray," << ray_profile.ray_index
+          << ",overlap_candidates_not_applied,"
+          << ray_profile.overlap_candidates_not_applied << '\n';
       out << "ray," << ray_profile.ray_index << ",analytical_points_requested,"
           << ray_profile.analytical_points_requested << '\n';
       out << "ray," << ray_profile.ray_index << ",analytical_points_evaluated,"
@@ -457,9 +533,12 @@ class ScopedAnalyticalTimer {
  public:
   ScopedAnalyticalTimer(LongitudinalProfiler* profiler,
                         AnalyticalStage stage)
-      : profiler(profiler),
+      : profiler(profiler && profiler->enabled && profiler->detail
+                    ? profiler : nullptr),
         stage(stage),
-        start(std::chrono::steady_clock::now()) {}
+        start(profiler && profiler->enabled && profiler->detail
+                  ? std::chrono::steady_clock::now()
+                  : std::chrono::steady_clock::time_point{}) {}
   ~ScopedAnalyticalTimer() {
     if (profiler && profiler->detail) {
       const std::uint64_t elapsed =
@@ -481,9 +560,11 @@ class ScopedProfileTimer {
  public:
   ScopedProfileTimer(LongitudinalProfiler* profiler,
                      Stage stage)
-      : profiler(profiler),
+      : profiler(profiler && profiler->enabled ? profiler : nullptr),
         stage(stage),
-        start(std::chrono::steady_clock::now()) {}
+        start(profiler && profiler->enabled
+                  ? std::chrono::steady_clock::now()
+                  : std::chrono::steady_clock::time_point{}) {}
 
   ~ScopedProfileTimer() {
     if (profiler) {
@@ -506,9 +587,12 @@ class ScopedCategoryTimer {
  public:
   ScopedCategoryTimer(LongitudinalProfiler* profiler,
                       std::size_t category)
-      : profiler(profiler),
+      : profiler(profiler && profiler->enabled && profiler->detail
+                    ? profiler : nullptr),
         category(category),
-        start(std::chrono::steady_clock::now()) {}
+        start(profiler && profiler->enabled && profiler->detail
+                  ? std::chrono::steady_clock::now()
+                  : std::chrono::steady_clock::time_point{}) {}
 
   ~ScopedCategoryTimer() {
     if (profiler && profiler->detail) {
