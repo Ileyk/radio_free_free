@@ -126,6 +126,13 @@ configuration can be run from any working directory. Unknown sections or keys
 are rejected. `--input-meta` is an alias for `--config`; the equivalent
 individual command-line options remain available for one-off runs.
 
+Adaptive longitudinal profiling is enabled with
+`--longitudinal-profile profiling.csv` or
+`[integration] longitudinal_profile = profiling.csv`. It requires
+`adaptive_longitudinal = true`. Use `--longitudinal-profile-detail` or
+`longitudinal_profile_detail = true` for per-ray diagnostics and fine-grained
+timers. Relative report paths are resolved beside the INI file.
+
 The file defines a `coordinates` string (`"cartesian"`, `"cylindrical"`, or
 `"spherical"`) and vectorized
 `density(x1, x2, x3)`, `temperature(x1, x2, x3)`,

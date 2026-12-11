@@ -54,6 +54,45 @@ class TransferInputTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unknown parameter section [unknown]", result.stderr)
 
+    def test_profile_detail_requires_profile_option(self):
+        result = subprocess.run(
+            [
+                str(TRANSFER_BINARY),
+                "--input",
+                "model.py",
+                "--output",
+                "spectrum.csv",
+                "--n0",
+                "1e5",
+                "--temperature0",
+                "1e4",
+                "--length0",
+                "1",
+                "--frequency-min-hz",
+                "1e9",
+                "--frequency-max-hz",
+                "1e10",
+                "--ray-bounds",
+                "-1",
+                "1",
+                "--image-bounds",
+                "-1",
+                "1",
+                "-1",
+                "1",
+                "--adaptive-longitudinal",
+                "--longitudinal-profile-detail",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "--longitudinal-profile-detail requires --longitudinal-profile",
+            result.stderr,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -128,6 +128,8 @@ class AnalyticalTransferTests(unittest.TestCase):
                         "relative_intensity_threshold = 1e-3",
                         "adaptive_longitudinal = true",
                         "integration_tolerance = 1e-3",
+                        "longitudinal_profile = profiling.csv",
+                        "longitudinal_profile_detail = true",
                         "",
                     ]
                 )
@@ -141,6 +143,8 @@ class AnalyticalTransferTests(unittest.TestCase):
             output_path = directory / "spectrum.csv"
             output = read_radio_output(output_path)
             metadata = output_path.read_text()
+            profiling_path = directory / "profiling.csv"
+            profiling = profiling_path.read_text()
 
         self.assertIn("Wrote 3", result.stdout)
         self.assertEqual(output.observer_sampling.image_resolution, (2, 2))
@@ -149,6 +153,31 @@ class AnalyticalTransferTests(unittest.TestCase):
             "# longitudinal_integration: adaptive_refinement",
             metadata,
         )
+        self.assertIn("rays_submitted", profiling)
+
+    def test_adaptive_profiling_report_is_written(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model_path = self.write_model(directory)
+            report_path = directory / "profiling.csv"
+            _, metadata = self.run_transfer(
+                model_path,
+                directory / "profiled.csv",
+                2,
+                4,
+                (
+                    "--adaptive-longitudinal",
+                    "--longitudinal-profile",
+                    str(report_path),
+                    "--longitudinal-profile-detail",
+                ),
+            )
+            report = report_path.read_text()
+
+        self.assertIn("rays_submitted", report)
+        self.assertIn("inclusive_stage,ray_geometry", report)
+        self.assertIn("analytical_stage,initial_pilot", report)
+        self.assertIn("metadata,detailed,all,1", report)
 
     def test_uniform_analytical_transfer_converges_with_sampling(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
