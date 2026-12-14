@@ -71,6 +71,8 @@ class AnalyticalTransferTests(unittest.TestCase):
                 "3",
                 "--view-theta-deg",
                 "0",
+                "--longitudinal-error-normalization",
+                "legacy_slab",
                 *extra_options,
                 "--image-resolution",
                 str(image_resolution),
@@ -131,6 +133,9 @@ class AnalyticalTransferTests(unittest.TestCase):
                         "relative_intensity_threshold = 1e-3",
                         "adaptive_longitudinal = true",
                         "integration_tolerance = 1e-3",
+                        "longitudinal_error_normalization = pilot_image_mean",
+                        "longitudinal_absolute_budget_fraction = 0.5",
+                        "longitudinal_compression_budget_fraction = 0",
                         "longitudinal_profile = profiling.csv",
                         "longitudinal_profile_detail = true",
                         "",
@@ -157,6 +162,8 @@ class AnalyticalTransferTests(unittest.TestCase):
             metadata,
         )
         self.assertIn("rays_submitted", profiling)
+        self.assertIn("# longitudinal_absolute_budget_fraction: 0.5", metadata)
+        self.assertIn("# longitudinal_compression_budget_fraction: 0", metadata)
 
     def test_adaptive_profiling_report_is_written(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -326,6 +333,293 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertGreater(cached[1]["locally_failing_segments"], 0)
         self.assertGreater(cached[1]["compression_fallbacks"], 0)
         self.assertGreater(cached[1]["operator_cache_length_misses"], 0)
+
+    def test_global_budget_corrects_overestimated_pilot(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            model.write_text(model.read_text().replace(
+                "return np.ones_like(x1)", "return 1.1*(1+0.9*np.sin(10*x3))"))
+            outputs = []
+            for name, cache_option in (
+                ("cached", ()),
+                ("uncached", ("--disable-longitudinal-operator-cache",)),
+            ):
+                report = directory / f"{name}-profile.csv"
+                values, metadata = self.run_transfer(
+                    model, directory / f"{name}.csv", 2, 2,
+                    ("--adaptive-longitudinal",
+                     "--longitudinal-error-normalization", "pilot_image_mean",
+                     "--longitudinal-absolute-budget-fraction", "1",
+                     "--integration-tolerance", "0.01",
+                     "--longitudinal-profile", str(report), *cache_option),
+                    ray_bounds=(-0.73, 1.19),
+                )
+                with report.open(newline="") as stream:
+                    rows = list(csv.reader(stream))
+                counters = {r[1]: int(r[3]) for r in rows if r[0] == "counter"}
+                diagnostics = {(r[1], r[2]): float(r[3]) for r in rows
+                               if r[0] == "spectral_diagnostic"}
+                purposes = {(r[0], r[1]): int(r[3]) for r in rows
+                            if r[0].startswith("operator_purpose_")}
+                self.assertEqual(counters["operator_requests"],
+                                 counters["operator_constructions"] +
+                                 counters["operator_cache_hits"])
+                for section, purpose in purposes:
+                    if section == "operator_purpose_requests":
+                        self.assertEqual(
+                            purposes[section, purpose],
+                            purposes["operator_purpose_constructions", purpose] +
+                            purposes["operator_purpose_cache_hits", purpose])
+                outputs.append((values, counters, diagnostics))
+                self.assertIn("# longitudinal_error_normalization: pilot_image_mean",
+                              metadata)
+
+        np.testing.assert_array_equal(outputs[0][0], outputs[1][0])
+        for _, counters, diagnostics in outputs:
+            self.assertGreater(counters["global_normalization_passes"], 1)
+            self.assertGreater(counters["posterior_rays_reverified"], 0)
+            self.assertEqual(counters["rays_submitted"], 4)
+            self.assertEqual(counters["visible_rays"], 4)
+            frequencies = {f for name, f in diagnostics if name == "probe"}
+            self.assertEqual(len(frequencies), 3)
+            for frequency in frequencies:
+                probe = diagnostics["probe", frequency]
+                self.assertGreater(diagnostics["pilot", frequency], probe)
+                self.assertLessEqual(
+                    diagnostics["allocated_budget", frequency],
+                    0.01 * probe * (1 + 1e-14),
+                )
+                error = (diagnostics["reference_discrepancy", frequency] +
+                         diagnostics["compression_discrepancy", frequency])
+                self.assertLessEqual(error, 0.01 * probe * (1 + 1e-14))
+                self.assertLessEqual(
+                    diagnostics["reference_discrepancy", frequency],
+                    diagnostics["reference_budget", frequency] * (1 + 1e-14))
+                self.assertLessEqual(
+                    diagnostics["compression_discrepancy", frequency],
+                    diagnostics["compression_budget", frequency] * (1 + 1e-14))
+
+    def test_mixed_budget_against_dense_multilayer_spectrum(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            model.write_text(
+                model.read_text()
+                .replace("return np.ones_like(x1)",
+                         "return (0.25+2*np.exp(-4*(x1-0.5)**2-4*(x2-0.5)**2))"
+                         "*(0.6+0.4*np.sin(2.5*x3))")
+                .replace("return 1.0\ndef electron",
+                         "return 0.3+1.5/(1+np.exp(8*(x3-0.1)))\ndef electron")
+                .replace("return 1.0\ndef ion_",
+                         "return 0.7+0.2*np.cos(x3)\ndef ion_")
+                .replace("    return 1.0\n",
+                         "    return 0.8+0.3*np.sin(x3)\n")
+            )
+            common = ("--frequency-count", "9", "--relative-intensity-threshold",
+                      "1e-12")
+            reference, _ = self.run_transfer(
+                model, directory / "reference.csv", 2, 8192, common,
+                ray_bounds=(-0.73, 1.19))
+            for tolerance in (1e-3, 1e-4, 1e-5):
+                for fraction in (0, 0.01, 0.1, 0.5, 1):
+                    with self.subTest(tolerance=tolerance, fraction=fraction):
+                        values, _ = self.run_transfer(
+                            model, directory / "adaptive.csv", 2, 8,
+                            (*common, "--adaptive-longitudinal",
+                             "--longitudinal-error-normalization", "pilot_image_mean",
+                             "--integration-tolerance", str(tolerance),
+                             "--longitudinal-absolute-budget-fraction", str(fraction)),
+                            ray_bounds=(-0.73, 1.19))
+                        self.assertLess(
+                            float(np.max(np.abs(values / reference - 1))),
+                            tolerance)
+
+    def test_posterior_correction_only_reprocesses_affected_rays(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            model.write_text(model.read_text().replace(
+                "return np.ones_like(x1)",
+                "return (1+0.9*np.sin(10*x3))"
+                "*(0.01+np.exp(-10*(x1-0.5)**2))"))
+            report = directory / "profile.csv"
+            self.run_transfer(
+                model, directory / "out.csv", 3, 2,
+                ("--adaptive-longitudinal", "--longitudinal-error-normalization",
+                 "pilot_image_mean", "--longitudinal-absolute-budget-fraction", "1",
+                 "--integration-tolerance", "0.01", "--longitudinal-profile",
+                 str(report)), ray_bounds=(-0.73, 1.19))
+            with report.open(newline="") as stream:
+                counters = {r[1]: int(r[3]) for r in csv.reader(stream)
+                            if r[0] == "counter"}
+        self.assertEqual(counters["rays_submitted"], 9)
+        self.assertEqual(counters["global_normalization_passes"], 2)
+        self.assertGreater(counters["posterior_rays_reverified"], 0)
+        self.assertLess(counters["posterior_rays_reverified"], 9)
+
+    def test_mixed_budget_homogeneous_slab_analytic_solution(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            values, _ = self.run_transfer(
+                model, directory / "slab.csv", 2, 4,
+                ("--adaptive-longitudinal", "--longitudinal-error-normalization",
+                 "pilot_image_mean", "--relative-intensity-threshold", "1e-12"))
+        frequencies = np.geomspace(1e9, 1e10, 3)
+        temperature = 1e4
+        x = 6.62607015e-27 * frequencies / (1.380649e-16 * temperature)
+        gaunt = np.logaddexp(
+            5.960 - np.sqrt(3) / np.pi * np.log(frequencies / 1e9), 1.0)
+        alpha = (3.692e8 / frequencies**3 * np.sqrt(1 / temperature) *
+                 1e10 * -np.expm1(-x) * gaunt)
+        planck = (2 * 6.62607015e-27 * frequencies**3 /
+                  (2.99792458e10**2 * np.expm1(x)))
+        expected = (planck * -np.expm1(-alpha * 2 * 6.957e10) *
+                    4 * (6.957e10**2))
+        np.testing.assert_allclose(values, expected, rtol=1e-11, atol=0)
+
+    def test_mixed_budget_cold_absorbing_foreground(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            model.write_text(model.read_text()
+                             .replace("return np.ones_like(x1)",
+                                      "return np.where(x3 > 0, 3.0, 1.0)")
+                             .replace("return 1.0\ndef electron",
+                                      "return np.where(x3 > 0, 0.4, 2.0)\ndef electron"))
+            common = ("--n0", "1e9", "--relative-intensity-threshold", "1e-12",
+                      "--frequency-count", "9")
+            reference, _ = self.run_transfer(model, directory / "reference.csv",
+                                             1, 8192, common)
+            adaptive, _ = self.run_transfer(
+                model, directory / "adaptive.csv", 1, 8,
+                (*common, "--adaptive-longitudinal",
+                 "--longitudinal-error-normalization", "pilot_image_mean",
+                 "--integration-tolerance", "1e-4"))
+        np.testing.assert_allclose(adaptive, reference, rtol=1e-4, atol=0)
+
+    def test_zero_pilot_and_zero_compression_budget(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            model.write_text(model.read_text().replace(
+                "return np.ones_like(x1)",
+                "return np.where(np.abs((x3-0.25)/0.15)<1, "
+                "(1-((x3-0.25)/0.15)**2)**2, 0)"))
+            report = directory / "profile.csv"
+            values, _ = self.run_transfer(
+                model, directory / "out.csv", 1, 1,
+                ("--adaptive-longitudinal", "--longitudinal-error-normalization",
+                 "pilot_image_mean", "--longitudinal-absolute-budget-fraction", "1",
+                 "--longitudinal-compression-budget-fraction", "0",
+                 "--longitudinal-profile", str(report)),
+                ray_bounds=(0, 1))
+            with report.open(newline="") as stream:
+                rows = list(csv.reader(stream))
+            counters = {r[1]: int(r[3]) for r in rows if r[0] == "counter"}
+            diagnostics = {(r[1], r[2]): float(r[3]) for r in rows
+                           if r[0] == "spectral_diagnostic"}
+            self.assertTrue(np.all(values > 0))
+            self.assertGreater(counters["pilot_restarts"], 0)
+            self.assertEqual(counters["mergers_applied"], 0)
+            self.assertEqual(counters["final_retained_segments"],
+                             counters["reference_segments_before_compression"])
+            for name, frequency in diagnostics:
+                if name == "initial_mean":
+                    self.assertEqual(diagnostics[name, frequency], 0)
+                    self.assertGreater(diagnostics["probe", frequency], 0)
+                    self.assertEqual(
+                        diagnostics["compression_discrepancy", frequency], 0)
+            model.write_text(model.read_text().replace("x3-0.25", "x3-0.125")
+                             .replace("/0.15", "/0.04"))
+            deeper, _ = self.run_transfer(
+                model, directory / "deeper.csv", 1, 1,
+                ("--adaptive-longitudinal", "--longitudinal-error-normalization",
+                 "pilot_image_mean", "--longitudinal-absolute-budget-fraction", "1",
+                 "--longitudinal-profile", str(report)),
+                ray_bounds=(0, 1))
+            deeper_uncached, _ = self.run_transfer(
+                model, directory / "deeper-uncached.csv", 1, 1,
+                ("--adaptive-longitudinal", "--longitudinal-error-normalization",
+                 "pilot_image_mean", "--longitudinal-absolute-budget-fraction", "1",
+                 "--disable-longitudinal-operator-cache"),
+                ray_bounds=(0, 1))
+            np.testing.assert_array_equal(deeper, deeper_uncached)
+            self.assertTrue(np.all(deeper > 0))
+            with report.open(newline="") as stream:
+                rows = list(csv.reader(stream))
+            diagnostics = {(r[1], r[2]): float(r[3]) for r in rows
+                           if r[0] == "spectral_diagnostic"}
+            for name, frequency in diagnostics:
+                if name == "initial_mean":
+                    self.assertEqual(diagnostics[name, frequency], 0)
+                    self.assertGreater(diagnostics["probe", frequency], 0)
+
+    def test_empty_occulted_global_pilot(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(
+                directory, opaque_objects="[{'shape': 'sphere', "
+                "'center': (0, 0, 0), 'radius': 1.0}]")
+            model.write_text(model.read_text().replace(
+                "return np.ones_like(x1)", "return np.zeros_like(x1)"))
+            report = directory / "profile.csv"
+            values, _ = self.run_transfer(
+                model, directory / "empty.csv", 1, 4,
+                ("--adaptive-longitudinal", "--longitudinal-error-normalization",
+                 "pilot_image_mean", "--longitudinal-profile", str(report)))
+            with report.open(newline="") as stream:
+                rows = list(csv.reader(stream))
+            counters = {r[1]: int(r[3]) for r in rows if r[0] == "counter"}
+            self.assertEqual(counters["occulted_rays"], 1)
+            self.assertTrue(np.all(values == 0))
+            for row in rows:
+                if row[0] == "spectral_diagnostic":
+                    self.assertTrue(np.isfinite(float(row[3])))
+                    self.assertEqual(float(row[3]), 0)
+
+    def test_mixed_budget_is_invariant_to_physical_normalization(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            first = self.write_model(directory)
+            first.write_text(first.read_text()
+                             .replace("return np.ones_like(x1)",
+                                      "return 1 + 0.3*np.sin(x3)")
+                             .replace("return 1.0\ndef electron",
+                                      "return 0.8 + 0.1*np.cos(x3)\ndef electron"))
+            second = directory / "rescaled.py"
+            second.write_text(first.read_text()
+                              .replace("return 1 + 0.3*np.sin(x3)",
+                                       "return (1 + 0.3*np.sin(x3)) / 2")
+                              .replace("return 0.8 + 0.1*np.cos(x3)",
+                                       "return (0.8 + 0.1*np.cos(x3)) / 2"))
+            options = ("--adaptive-longitudinal", "--longitudinal-error-normalization",
+                       "pilot_image_mean", "--relative-intensity-threshold", "1e-12")
+            first_values, _ = self.run_transfer(
+                first, directory / "first.csv", 2, 8, options,
+                ray_bounds=(-0.73, 1.19))
+            second_values, _ = self.run_transfer(
+                second, directory / "second.csv", 2, 8,
+                (*options, "--n0", "2e5", "--temperature0", "2e4"),
+                ray_bounds=(-0.73, 1.19))
+        np.testing.assert_array_equal(first_values, second_values)
+
+    def test_mixed_budget_option_validation(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            for option, value in (
+                ("--longitudinal-error-normalization", "unknown"),
+                ("--longitudinal-absolute-budget-fraction", "-0.1"),
+                ("--longitudinal-absolute-budget-fraction", "1.1"),
+                ("--longitudinal-compression-budget-fraction", "-0.1"),
+                ("--longitudinal-compression-budget-fraction", "1"),
+            ):
+                with self.subTest(option=option, value=value):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.run_transfer(model, directory / "out.csv", 1, 4,
+                                          (option, value))
 
     def test_uniform_analytical_transfer_converges_with_sampling(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

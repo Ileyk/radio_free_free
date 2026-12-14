@@ -14,6 +14,12 @@ bool same_operator(const SegmentOperator& a, const SegmentOperator& b) {
 }
 
 void test_cache() {
+  CompensatedSum sum;
+  sum.add(1.0e20L);
+  for (std::size_t i = 0; i < 32768; ++i) sum.add(1.0L);
+  require(sum.value() > 1.0e20L, "quadrature summation lost faint contributions");
+  require(weighted_intensity(1.0, std::numeric_limits<double>::denorm_min()) > 0.0L,
+          "small positive intensity was lost");
   rff_profile::LongitudinalProfiler profiler;
   CachedOperatorPartition::Tracker tracker{&profiler};
   {
@@ -24,7 +30,7 @@ void test_cache() {
     const FlowSample right{0.9e4, 3e10, 1.4, false};
     const std::vector<double> frequencies{1e9, 1e10};
     std::vector<AdaptiveContext> contexts(frequencies.size());
-    for (auto& context : contexts) context.ray_intensity = 1.0;
+    for (auto& context : contexts) context.ray_error_scale = 1.0;
     std::vector<SegmentOperator> left_ops, right_ops;
     bool missed = false;
     double construction_length = 0.0;
@@ -38,6 +44,21 @@ void test_cache() {
             "wrong construction length");
     const std::vector<AdaptiveSegment> children{
         {lower, middle, left}, {middle, upper, right}};
+    const auto contexts_with_floor = build_segment_pilot_contexts(
+        children, frequencies, scale, std::vector<double>(frequencies.size(), 1.0));
+    for (std::size_t f = 0; f < frequencies.size(); ++f) {
+      const auto first = segment_operator(
+          left, frequencies[f], (middle - lower) * scale);
+      const auto second = segment_operator(
+          right, frequencies[f], (upper - middle) * scale);
+      const double physical_intensity =
+          second.transmission * first.source_contribution +
+          second.source_contribution;
+      require(contexts_with_floor[0][f].ray_intensity == physical_intensity,
+              "physical ray intensity includes the legacy error floor");
+      require(contexts_with_floor[0][f].ray_error_scale == 1.0,
+              "legacy error scale was not preserved");
+    }
     CachedOperatorPartition cache;
     cache.attach(&tracker);
     cache.resize_replace(2, frequencies.size());
@@ -178,6 +199,49 @@ void compare_partitions(const char* parameter_file, bool expect_fallback) {
             "fixture did not exercise compression fallback");
     require(cached_profile.counters.operator_cache_length_misses > 0,
             "fixture did not exercise exact-length misses");
+
+    options.longitudinal_error_normalization = "pilot_image_mean";
+    options.longitudinal_compression_budget_fraction = 0.0;
+    const std::vector<std::array<double, 2>> weighted_rays{{0.0, 0.0}, {0.5, 0.0}};
+    rff_profile::LongitudinalProfiler combined, first, second;
+    build_globally_normalized_rays(model, image, options, weighted_rays,
+                                   frequencies, {1.0, 3.0}, &combined);
+    build_globally_normalized_rays(model, image, options, {weighted_rays[0]},
+                                   frequencies, {1.0}, &first);
+    build_globally_normalized_rays(model, image, options, {weighted_rays[1]},
+                                   frequencies, {1.0}, &second);
+    for (std::size_t f = 0; f < frequencies.size(); ++f) {
+      require(first.spectral_errors[f].pilot != second.spectral_errors[f].pilot,
+              "weighted fixture must have unequal ray intensities");
+      const auto expected = (first.spectral_errors[f].pilot +
+                             3.0 * second.spectral_errors[f].pilot) / 4.0;
+      const auto actual = combined.spectral_errors[f].initial_mean;
+      require(std::abs(actual - expected) <= std::abs(expected) * 1e-14,
+              "unequal quadrature weights produced an incorrect mean");
+      require(combined.spectral_errors[f].compression_discrepancy == 0.0,
+              "zero compression budget changed the reference ray");
+    }
+    options.longitudinal_compression_budget_fraction = 0.1;
+    options.disable_longitudinal_operator_cache = false;
+    const auto with_cache = build_globally_normalized_rays(
+        model, image, options, weighted_rays, frequencies, {1.0, 3.0}, nullptr);
+    options.disable_longitudinal_operator_cache = true;
+    const auto without_cache = build_globally_normalized_rays(
+        model, image, options, weighted_rays, frequencies, {1.0, 3.0}, nullptr);
+    for (std::size_t ray = 0; ray < weighted_rays.size(); ++ray) {
+      const auto a = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace(), with_cache[ray].segments);
+      const auto b = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace(), without_cache[ray].segments);
+      require(a.extent(0) == b.extent(0),
+              "globally normalized partition sizes differ");
+      for (std::size_t i = 0; i < a.extent(0); ++i) {
+        for (std::size_t field = 0; field < kAdaptiveSegmentFieldCount; ++field) {
+          require(a(i, field) == b(i, field),
+                  "globally normalized partitions differ");
+        }
+      }
+    }
   }
 }
 }  // namespace

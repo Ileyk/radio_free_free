@@ -5,7 +5,7 @@ opaque_objects = []
 
 
 def density(x, y, z):
-    return np.exp(-30 * (z - 0.123) ** 2) + 0.01
+    return (np.exp(-30 * (z - 0.123) ** 2) + 0.01) * (1 + 0.2 * x * x)
 
 
 def temperature(x, y, z):

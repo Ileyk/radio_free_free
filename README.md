@@ -332,20 +332,57 @@ across `--ray-bounds`; intervals are halved where the affine transfer-operator
 error exceeds `--integration-tolerance` (default `1e-3`). Refinement is tested
 at reference frequencies spaced by half a decade, and the resulting per-ray
 segments are reused for the full spectrum. A coarse pilot establishes a
-physically scaled ray error budget; pilot misses trigger a finer pilot, and
+screen-wide intensity scale; pilot misses trigger a finer pilot, and
 the refined reference ray is independently checked for convergence. Adjacent
 segments are then tentatively merged using their affine transfer operators;
 the compressed ray is used only if a full-ray verification remains within the
-same error budget. Pilot reconstruction and convergence verification are
+compression budget. Pilot reconstruction and convergence verification are
 performed independently for each ray, so a missed-emission feature in one ray
 does not restart refinement for other image rays. Opaque surfaces are
 intersected analytically before refinement, so only visible material is
 sampled. Transfer operators are reused with exact physical-sample and
 segment-length matching throughout reference verification and compression.
 Use `--disable-longitudinal-operator-cache` for uncached numerical comparisons.
-The adaptive tolerance
-controls longitudinal sampling; image-plane resolution remains independently
-controlled by `--image-resolution`.
+
+The default `[integration] longitudinal_error_normalization = pilot_image_mean`
+uses the area-weighted mean pilot intensity over the entire screen, including
+dark rays. For tolerance `epsilon`, absolute fraction `f_abs` (default `0.1`)
+and each reference frequency, the total per-ray budget is
+`epsilon * max((1-f_abs)*I_ray, f_abs*I_mean)`. Configure `f_abs` with
+`longitudinal_absolute_budget_fraction` in `[0,1]`; faint rays have no separate
+relative-error cap. `longitudinal_compression_budget_fraction` (default `0.1`,
+range `[0,1)`) assigns that fraction to compression and the remainder to
+reference refinement. Zero disables compression. Equivalent command-line
+options use hyphens instead of underscores.
+
+A global midpoint pilot precedes individual ray construction. To bound memory,
+it processes one ray at a time; pilot samples are evaluated again during
+individual refinement. If a zero pilot misses emission at quarter points, a
+subdivided pilot supplies an updated scale without disabling missed-emission
+checks; emission discovered by later verification also updates a zero global
+scale and restarts the affected ray. After all rays are verified, the solver checks both the sum of absolute
+reference/compression discrepancies and the sum of allocated budgets against
+the probe spectrum. It tightens budgets and reprocesses affected rays when
+necessary, or fails explicitly if the global iteration limit is reached.
+`longitudinal_error_normalization = legacy_slab` retains the previous slab
+normalization and its original independent refinement/compression tolerances
+for comparisons; the two budget-fraction settings do not affect that mode.
+
+The profiling CSV contains global pilot timing and work, normalization passes,
+posterior re-verifications and per-reference-frequency spectral diagnostics.
+`global_pilot_extra_bytes` estimates peak pilot sample and intensity payload;
+`global_normalization_payload_bytes` estimates persistent normalization
+payload, and `peak_compression_budget_scratch_bytes` estimates additional
+compression-budget scratch payload. These exclude allocator overhead and
+existing ray storage.
+
+These are numerical error estimates, not certified bounds on the exact
+solution. Convergence at the reference frequencies does not guarantee
+convergence at intermediate frequencies. Independently test the initial
+ray-sampling resolution, image resolution and domain extent. The longitudinal
+tolerance excludes the separate final-integration early-termination error
+controlled by `relative_intensity_threshold`; use a substantially smaller
+threshold in accuracy benchmarks.
 
 `rff-transfer` also writes one legacy VTK `POLYDATA` stop surface per reference
 frequency beside the spectrum CSV, whether longitudinal integration is

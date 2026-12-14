@@ -99,6 +99,9 @@ struct Options {
   double frequency_max = 0.0;
   double relative_intensity_threshold = 1.0e-3;
   double integration_tolerance = 1.0e-3;
+  std::string longitudinal_error_normalization = "pilot_image_mean";
+  double longitudinal_absolute_budget_fraction = 0.1;
+  double longitudinal_compression_budget_fraction = 0.1;
   std::size_t frequency_count = 64;
   std::size_t image_nu = 128;
   std::size_t image_nv = 128;
@@ -571,11 +574,84 @@ struct CachedOperatorPartition {
 
 struct AdaptiveContext {
   double ray_intensity = 0.0;
+  double ray_error_scale = 0.0;
   double incoming_intensity = 0.0;
   double foreground_transmission = 1.0;
   double pilot_interval_source = 0.0;
   double pilot_interval_transmission = 1.0;
 };
+
+struct LongitudinalRayBudget {
+  const Options& options;
+  const std::vector<double>& image_mean;
+  std::vector<double> reference_caps;
+  std::vector<double> compression_caps;
+  bool contributes_to_mean = true;
+
+  double value(std::size_t frequency, double intensity, bool compression) const {
+    if (!std::isfinite(intensity) || intensity < 0.0 ||
+        !std::isfinite(image_mean[frequency]) || image_mean[frequency] < 0.0) {
+      throw std::runtime_error("invalid intensity in longitudinal error budget");
+    }
+    const double absolute = options.longitudinal_absolute_budget_fraction;
+    const double fraction = compression
+        ? options.longitudinal_compression_budget_fraction
+        : 1.0 - options.longitudinal_compression_budget_fraction;
+    const double scale = std::max((1.0 - absolute) * intensity,
+                                  absolute * image_mean[frequency]);
+    const double budget = options.integration_tolerance * fraction * scale;
+    return std::min(budget, compression ? compression_caps[frequency]
+                                        : reference_caps[frequency]);
+  }
+};
+
+struct LongitudinalRayDiagnostics {
+  std::vector<double> reference;
+  std::vector<double> probe;
+  std::vector<double> reference_budget;
+  std::vector<double> reference_required;
+  std::vector<double> compressed;
+  std::vector<double> compression_budget;
+  std::vector<double> compression_required;
+  std::size_t reference_segments = 0;
+  std::size_t selected_segments = 0;
+
+  explicit LongitudinalRayDiagnostics(std::size_t frequency_count)
+      : reference(frequency_count), probe(frequency_count),
+        reference_budget(frequency_count), reference_required(frequency_count),
+        compressed(frequency_count), compression_budget(frequency_count),
+        compression_required(frequency_count) {}
+};
+
+struct GlobalPilotEmissionDiscovered {
+  std::vector<double> intensities;
+};
+
+struct CompensatedSum {
+  long double sum = 0.0L;
+  long double correction = 0.0L;
+
+  void add(long double value) {
+    const long double next = sum + value;
+    correction += std::abs(sum) >= std::abs(value)
+        ? (sum - next) + value : (value - next) + sum;
+    sum = next;
+  }
+
+  long double value() const { return sum + correction; }
+};
+
+long double weighted_intensity(double weight, double intensity) {
+  if (!std::isfinite(intensity) || intensity < 0.0) {
+    throw std::runtime_error("invalid weighted intensity");
+  }
+  const long double product = static_cast<long double>(weight) * intensity;
+  if (!std::isfinite(product) ||
+      (weight > 0.0 && intensity > 0.0 && product == 0.0L)) {
+    throw std::runtime_error("weighted intensity is outside the available range");
+  }
+  return product;
+}
 
 struct AdaptiveRaySamples {
   AdaptiveSegmentView segments;
@@ -598,6 +674,9 @@ void usage(std::ostream& out) {
          " --image-bounds UMIN UMAX VMIN VMAX"
          " --ray-bounds SMIN SMAX [--ray-samples NS]"
          " [--adaptive-longitudinal [--integration-tolerance (0,1)]]\n"
+         "  Longitudinal error: [--longitudinal-error-normalization MODE]"
+         " [--longitudinal-absolute-budget-fraction 0..1]"
+         " [--longitudinal-compression-budget-fraction 0..<1]\n"
          "  Config file sections: [model], [output], [physics], [spectrum],"
          " [rays], [screen], [integration]\n"
          "  Profiling: [--longitudinal-profile PATH]"
@@ -843,6 +922,12 @@ Options parse_command_line_options(int argc, char** argv) {
     } else if (key == "--integration-tolerance") {
       options.integration_tolerance = parse_positive(value, key);
       options.integration_tolerance_given = true;
+    } else if (key == "--longitudinal-error-normalization") {
+      options.longitudinal_error_normalization = value;
+    } else if (key == "--longitudinal-absolute-budget-fraction") {
+      options.longitudinal_absolute_budget_fraction = parse_finite(value, key);
+    } else if (key == "--longitudinal-compression-budget-fraction") {
+      options.longitudinal_compression_budget_fraction = parse_finite(value, key);
     } else if (key == "--longitudinal-profile") {
       options.longitudinal_profile_path = value;
       options.longitudinal_profile_given = true;
@@ -885,6 +970,21 @@ Options parse_command_line_options(int argc, char** argv) {
   }
   if (options.integration_tolerance >= 1.0) {
     throw std::invalid_argument("--integration-tolerance must be less than one");
+  }
+  if (options.longitudinal_error_normalization != "legacy_slab" &&
+      options.longitudinal_error_normalization != "pilot_image_mean") {
+    throw std::invalid_argument(
+        "--longitudinal-error-normalization must be legacy_slab or pilot_image_mean");
+  }
+  if (options.longitudinal_absolute_budget_fraction < 0.0 ||
+      options.longitudinal_absolute_budget_fraction > 1.0) {
+    throw std::invalid_argument(
+        "--longitudinal-absolute-budget-fraction must be in [0,1]");
+  }
+  if (options.longitudinal_compression_budget_fraction < 0.0 ||
+      options.longitudinal_compression_budget_fraction >= 1.0) {
+    throw std::invalid_argument(
+        "--longitudinal-compression-budget-fraction must be in [0,1)");
   }
   if (options.integration_tolerance_given && !options.adaptive_longitudinal) {
     throw std::invalid_argument(
@@ -967,6 +1067,9 @@ Options parse_parameter_file(const std::string& path) {
                   "view_phi_deg"}},
       {"integration", {"relative_intensity_threshold",
                        "adaptive_longitudinal", "integration_tolerance",
+                       "longitudinal_error_normalization",
+                       "longitudinal_absolute_budget_fraction",
+                       "longitudinal_compression_budget_fraction",
                        "longitudinal_profile",
                        "longitudinal_profile_detail",
                        "disable_longitudinal_operator_cache"}},
@@ -1045,6 +1148,12 @@ Options parse_parameter_file(const std::string& path) {
                          "--relative_intensity_threshold");
   append_optional_scalar("integration", "integration_tolerance",
                          "--integration-tolerance");
+  append_optional_scalar("integration", "longitudinal_error_normalization",
+                         "--longitudinal-error-normalization");
+  append_optional_scalar("integration", "longitudinal_absolute_budget_fraction",
+                         "--longitudinal-absolute-budget-fraction");
+  append_optional_scalar("integration", "longitudinal_compression_budget_fraction",
+                         "--longitudinal-compression-budget-fraction");
   const auto integration_profile = sections.find("integration");
   if (integration_profile != sections.end()) {
     const auto profile_path =
@@ -2333,7 +2442,8 @@ std::vector<std::vector<AdaptiveContext>> build_pilot_contexts(
     double foreground_transmission = 1.0;
     for (std::size_t i = samples.size(); i > 0; --i) {
       AdaptiveContext& context = contexts[i - 1][frequency_index];
-      context.ray_intensity =
+      context.ray_intensity = pilot_intensity;
+      context.ray_error_scale =
           std::max(pilot_intensity, image_scales[frequency_index]);
       context.foreground_transmission = foreground_transmission;
       foreground_transmission *= operations[i - 1].transmission;
@@ -2349,7 +2459,9 @@ std::vector<std::vector<AdaptiveContext>> build_segment_pilot_contexts(
     rff_profile::LongitudinalProfiler* profiler = nullptr,
     rff_profile::OperatorPurpose purpose =
         rff_profile::OperatorPurpose::ReferenceContext,
-    CachedOperatorPartition* cache = nullptr) {
+    CachedOperatorPartition* cache = nullptr,
+    const LongitudinalRayBudget* budget = nullptr,
+    bool compression = false) {
   if (cache) {
       cache->resize_append(segments.size(), frequencies.size());
   }
@@ -2386,8 +2498,10 @@ std::vector<std::vector<AdaptiveContext>> build_segment_pilot_contexts(
     double foreground_transmission = 1.0;
     for (std::size_t i = segments.size(); i > 0; --i) {
       AdaptiveContext& context = contexts[i - 1][frequency_index];
-      context.ray_intensity =
-          std::max(pilot_intensity, image_scales[frequency_index]);
+      context.ray_intensity = pilot_intensity;
+      context.ray_error_scale = budget
+          ? budget->value(frequency_index, pilot_intensity, compression)
+          : std::max(pilot_intensity, image_scales[frequency_index]);
       context.foreground_transmission = foreground_transmission;
       foreground_transmission *= operations[i - 1].transmission;
     }
@@ -2413,7 +2527,8 @@ bool refinement_criteria_pass(
     CachedOperatorPartition* coarse_cache = nullptr,
     const std::vector<AdaptiveSegment>* coarse_segments = nullptr,
     const std::size_t coarse_segment_index = 0,
-    double* fine_construction_length = nullptr) {
+    double* fine_construction_length = nullptr,
+    std::vector<double>* required_budget = nullptr) {
   bool passes = true;
   left_operations.clear();
   right_operations.clear();
@@ -2461,7 +2576,17 @@ bool refinement_criteria_pass(
          std::abs(coarse.transmission - fine_transmission) *
              std::abs(context.incoming_intensity));
     const double local_budget =
-        tolerance * context.ray_intensity * interval_fraction;
+        tolerance * context.ray_error_scale * interval_fraction;
+    if (required_budget) {
+      if (!(interval_fraction > 0.0) || !std::isfinite(local_error)) {
+        throw std::runtime_error("invalid adaptive reference error estimate");
+      }
+      const double required = local_error / interval_fraction;
+      if (!std::isfinite(required)) {
+        throw std::runtime_error("adaptive reference error estimate overflow");
+      }
+      (*required_budget)[i] = std::max((*required_budget)[i], required);
+    }
     if (local_error > local_budget) {
       passes = false;
     }
@@ -2860,7 +2985,7 @@ void verify_reference_ray(std::vector<AdaptiveSegment>& segments,
       const double refined_intensity = integrate_adaptive_ray(
           probe_refined, frequencies[i], length_scale_cm);
       const double absolute_budget =
-          tolerance * contexts.front()[i].ray_intensity;
+          tolerance * contexts.front()[i].ray_error_scale;
       const double intensity_scale =
           std::max(std::abs(current_intensity), std::abs(refined_intensity));
       if (std::abs(current_intensity - refined_intensity) > absolute_budget ||
@@ -2902,10 +3027,12 @@ bool merged_operator_matches(const std::vector<AdaptiveSegment>& reference,
                               CachedOperatorPartition* existing_cache =
                                  nullptr,
                               std::vector<SegmentOperator>* candidate_operations =
-                                 nullptr) {
+                                 nullptr,
+                              std::vector<double>* required_budget = nullptr) {
   const double interval_fraction =
       (reference[end - 1].upper - reference[begin].lower) *
       length_scale_cm / total_ray_length_cm;
+  if (required_budget) required_budget->assign(frequencies.size(), 0.0);
   for (std::size_t frequency_index = 0;
        frequency_index < frequencies.size(); ++frequency_index) {
     const double frequency = frequencies[frequency_index];
@@ -2947,7 +3074,7 @@ bool merged_operator_matches(const std::vector<AdaptiveSegment>& reference,
     const AdaptiveContext& outgoing =
         contexts[end - 1][frequency_index];
     const double local_budget =
-        tolerance * incoming.ray_intensity * interval_fraction;
+        tolerance * incoming.ray_error_scale * interval_fraction;
     const double local_error =
         outgoing.foreground_transmission *
         (std::abs(reference_source -
@@ -2955,6 +3082,16 @@ bool merged_operator_matches(const std::vector<AdaptiveSegment>& reference,
          std::abs(reference_transmission -
                   candidate_operation.transmission) *
              std::abs(incoming.incoming_intensity));
+    if (required_budget) {
+      if (!(interval_fraction > 0.0) || !std::isfinite(local_error)) {
+        throw std::runtime_error("invalid compression error estimate");
+      }
+      const double required = local_error / interval_fraction;
+      if (!std::isfinite(required)) {
+        throw std::runtime_error("compression error estimate overflow");
+      }
+      (*required_budget)[frequency_index] = required;
+    }
     if (local_error > local_budget) {
       return false;
     }
@@ -3184,7 +3321,7 @@ AdaptiveRaySamples build_adaptive_ray_samples(
               compressed, frequency, options.length_scale_cm);
           const double verification_budget =
               options.integration_tolerance *
-              reference_contexts.front()[frequency_index].ray_intensity;
+              reference_contexts.front()[frequency_index].ray_error_scale;
           const double verification_scale =
               std::max(std::abs(reference_intensity),
                        std::abs(compressed_intensity));
@@ -3375,13 +3512,40 @@ struct AnalyticalInitialInterval {
   std::vector<std::size_t> pilot_indices;
 };
 
+std::pair<double, double> initial_visible_interval(
+    const Options& options, std::size_t index, double visible_min,
+    double base_step) {
+  const double domain_min = options.ray_bounds[0];
+  const double lower = std::max(
+      domain_min + static_cast<double>(index) * base_step, visible_min);
+  const double upper = index + 1 == options.ray_samples
+      ? options.ray_bounds[1]
+      : domain_min + static_cast<double>(index + 1) * base_step;
+  return {lower, upper};
+}
+
+double initial_pilot_coordinate(double lower, double upper,
+                                std::size_t sample, std::size_t count) {
+  return lower + (static_cast<double>(sample) + 0.5) *
+                     (upper - lower) / count;
+}
+
+std::vector<AdaptiveRaySamples> build_globally_normalized_rays(
+    const AnalyticalModel& model, const ImageGeometry& image,
+    const Options& options,
+    const std::vector<std::array<double, 2>>& ray_coordinates,
+    const std::vector<double>& frequencies, const std::vector<double>& weights,
+    rff_profile::LongitudinalProfiler* profiler);
+
 std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     const AnalyticalModel& model, const ImageGeometry& image,
     const Options& options, std::vector<AnalyticalAdaptiveRay>& rays,
     const std::vector<double>& frequencies,
     const std::vector<double>& image_scales,
     rff_profile::LongitudinalProfiler* profiler = nullptr,
-    std::size_t global_ray_offset = 0) {
+    std::size_t global_ray_offset = 0,
+    const LongitudinalRayBudget* budget_policy = nullptr,
+    LongitudinalRayDiagnostics* diagnostics = nullptr) {
   const std::size_t ray_count = rays.size();
   const auto compression_start =
       profiler ? std::chrono::steady_clock::now()
@@ -3395,6 +3559,7 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
   for (std::size_t ray = 0; ray < ray_count; ++ray) {
     rays[ray].operator_cache.sort_segments(rays[ray].segments);
     reference[ray] = rays[ray].segments;
+    if (diagnostics) diagnostics->reference_segments = reference[ray].size();
     if (profiler) {
       profiler->counters.reference_segments_before_compression +=
           reference[ray].size();
@@ -3409,7 +3574,15 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
       reference_contexts[ray] = build_segment_pilot_contexts(
           reference[ray], frequencies, options.length_scale_cm, image_scales,
           profiler, rff_profile::OperatorPurpose::CompressionContext,
-          &reference_caches[ray]);
+          &reference_caches[ray], budget_policy, true);
+      if (budget_policy && diagnostics) {
+        for (auto& context : reference_contexts[ray]) {
+          for (std::size_t f = 0; f < frequencies.size(); ++f) {
+            context[f].ray_error_scale =
+                budget_policy->value(f, diagnostics->reference[f], true);
+          }
+        }
+      }
     }
     compressed_caches[ray] = reference_caches[ray];
   }
@@ -3418,7 +3591,10 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     std::size_t ray;
     std::size_t first_segment;
   };
-  for (int pass = 0; pass < kMaximumAdaptiveDepth; ++pass) {
+  for (int pass = 0;
+       pass < kMaximumAdaptiveDepth &&
+           (!budget_policy || options.longitudinal_compression_budget_fraction > 0.0);
+       ++pass) {
     if (profiler) {
       ++profiler->counters.compression_passes;
       for (std::size_t ray = 0; ray < ray_count; ++ray) {
@@ -3443,6 +3619,14 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
           segments, frequencies, options.length_scale_cm, image_scales,
           profiler, rff_profile::OperatorPurpose::CompressionContext,
           &compressed_caches[ray]);
+      if (budget_policy) {
+        for (auto& context : contexts[ray]) {
+          for (std::size_t f = 0; f < frequencies.size(); ++f) {
+            context[f].ray_error_scale =
+                reference_contexts[ray].front()[f].ray_error_scale;
+          }
+        }
+      }
       for (std::size_t first = 0; first + 1 < segments.size(); ++first) {
         if (profiler) ++profiler->counters.adjacent_segment_pairs_considered;
         if (segments[first].sample.opaque ||
@@ -3473,15 +3657,32 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     }
     std::vector<std::vector<SegmentOperator>> merged_candidate_operators(
         ray_count);
+    std::vector<std::vector<double>> merged_candidate_budgets(ray_count);
     for (std::size_t ray = 0; ray < ray_count; ++ray) {
       if (!options.disable_longitudinal_operator_cache) {
         merged_candidate_operators[ray].resize(
+            accepted[ray].size() * frequencies.size());
+      }
+      if (diagnostics) {
+        merged_candidate_budgets[ray].resize(
             accepted[ray].size() * frequencies.size());
       }
     }
     bool any_merge = false;
     std::vector<SegmentOperator> candidate_operations;
     candidate_operations.reserve(frequencies.size());
+    std::vector<double> candidate_required;
+    if (diagnostics) {
+      candidate_required.reserve(frequencies.size());
+      if (profiler) {
+        std::uint64_t bytes = candidate_required.capacity() * sizeof(double);
+        for (const auto& values : merged_candidate_budgets) {
+          bytes += values.capacity() * sizeof(double);
+        }
+        profiler->counters.peak_compression_budget_scratch_bytes =
+            std::max(profiler->counters.peak_compression_budget_scratch_bytes, bytes);
+      }
+    }
     for (std::size_t candidate_index = 0;
          candidate_index < candidates.size(); ++candidate_index) {
       if (profiler) ++profiler->counters.merger_candidates_assessed;
@@ -3498,10 +3699,12 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
       if (merged_operator_matches(
               segments, first, first + 2, merged, frequencies,
               contexts[candidate.ray], total_ray_length_cm,
-              options.length_scale_cm, options.integration_tolerance,
+              options.length_scale_cm,
+              budget_policy ? 1.0 : options.integration_tolerance,
               profiler,
               &compressed_caches[candidate.ray],
-              &candidate_operations)) {
+              &candidate_operations,
+              diagnostics ? &candidate_required : nullptr)) {
         if (profiler) {
           ++profiler->counters.merger_candidates_satisfied;
         }
@@ -3510,6 +3713,11 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
         if (!options.disable_longitudinal_operator_cache) {
           std::copy(candidate_operations.begin(), candidate_operations.end(),
                     merged_candidate_operators[candidate.ray].begin() +
+                        first * frequencies.size());
+        }
+        if (diagnostics) {
+          std::copy(candidate_required.begin(), candidate_required.end(),
+                    merged_candidate_budgets[candidate.ray].begin() +
                         first * frequencies.size());
         }
         any_merge = true;
@@ -3554,6 +3762,12 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
           next.push_back(merged_candidates[ray][segment]);
           for (std::size_t frequency = 0;
                frequency < frequencies.size(); ++frequency) {
+            if (diagnostics) {
+              diagnostics->compression_required[frequency] = std::max(
+                  diagnostics->compression_required[frequency],
+                  merged_candidate_budgets[ray][
+                      segment * frequencies.size() + frequency]);
+            }
             if (next_compressed_caches[ray].enabled) {
               next_compressed_caches[ray].set(
                   next, next_segment, frequency,
@@ -3605,11 +3819,29 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
           profiler,
           rff_profile::OperatorPurpose::FinalCompressionCandidate,
           &compressed_caches[ray], frequency_index);
-      const double budget =
-          options.integration_tolerance *
-          reference_contexts[ray].front()[frequency_index].ray_intensity;
+      if (budget_policy &&
+          (!std::isfinite(reference_intensity) || reference_intensity < 0.0 ||
+           !std::isfinite(compressed_intensity) || compressed_intensity < 0.0)) {
+        throw std::runtime_error("invalid compression intensity estimate");
+      }
+      const double budget = (budget_policy ? 1.0 : options.integration_tolerance) *
+          reference_contexts[ray].front()[frequency_index].ray_error_scale;
+      if (diagnostics) {
+        diagnostics->compressed[frequency_index] = compressed_intensity;
+        diagnostics->compression_budget[frequency_index] = budget;
+      }
       if (profiler) ++profiler->counters.global_compression_comparisons;
       if (std::abs(reference_intensity - compressed_intensity) > budget) {
+        if (diagnostics) {
+          diagnostics->compressed = diagnostics->reference;
+          diagnostics->selected_segments = reference[ray].size();
+          std::fill(diagnostics->compression_required.begin(),
+                    diagnostics->compression_required.end(), 0.0);
+          for (std::size_t f = 0; f < frequencies.size(); ++f) {
+            diagnostics->compression_budget[f] =
+                budget_policy->value(f, diagnostics->reference[f], true);
+          }
+        }
         if (profiler) {
           ++profiler->counters.global_compression_failures;
           ++profiler->counters.compression_fallbacks;
@@ -3633,6 +3865,7 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
       profiler->counters.final_retained_segments += compressed[ray].size();
     }
   }
+  if (diagnostics) diagnostics->selected_segments = compressed.front().size();
   if (profiler) {
     profiler->record_stage(
         rff_profile::Stage::Compression,
@@ -3651,7 +3884,10 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     const std::vector<double>& frequencies,
     rff_profile::LongitudinalProfiler* profiler = nullptr,
     bool top_level = true,
-    std::size_t global_ray_offset = 0) {
+    std::size_t global_ray_offset = 0,
+    const LongitudinalRayBudget* budget_policy = nullptr,
+    LongitudinalRayDiagnostics* diagnostics = nullptr,
+    bool count_ray_geometry = true) {
   const std::size_t ray_count = ray_coordinates.size();
   std::vector<std::size_t> visible_ray_ids;
   if (top_level && profiler) {
@@ -3665,15 +3901,30 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
       profiler && profiler->detail
           ? std::chrono::steady_clock::now()
           : std::chrono::steady_clock::time_point{};
-  if (ray_count > 1) {
+  const bool global_normalization =
+      top_level && options.longitudinal_error_normalization == "pilot_image_mean";
+  if (ray_count > 1 || global_normalization) {
+    std::vector<AdaptiveRaySamples> normalized_rays;
+    if (global_normalization) {
+      const double area = image.du * image.dv *
+                          options.length_scale_cm * options.length_scale_cm;
+      if (!(area > 0.0) || !std::isfinite(area)) {
+        throw std::runtime_error("invalid image quadrature area");
+      }
+      normalized_rays = build_globally_normalized_rays(
+          model, image, options, ray_coordinates, frequencies,
+          std::vector<double>(ray_count, area), profiler);
+    }
     std::vector<std::array<double, kAdaptiveSegmentFieldCount>>
         packed_segments;
     std::vector<std::size_t> host_offsets(ray_count + 1, 0);
     for (std::size_t ray = 0; ray < ray_count; ++ray) {
       if (profiler) profiler->current_ray = global_ray_offset + ray;
-      const AdaptiveRaySamples single_ray = build_adaptive_analytical_ray_samples(
-          model, image, options, {ray_coordinates[ray]}, frequencies,
-          profiler, false, global_ray_offset + ray);
+      const AdaptiveRaySamples single_ray = global_normalization
+          ? normalized_rays[ray]
+          : build_adaptive_analytical_ray_samples(
+                model, image, options, {ray_coordinates[ray]}, frequencies,
+                profiler, false, global_ray_offset + ray);
       const auto host_segments = Kokkos::create_mirror_view_and_copy(
           Kokkos::HostSpace(), single_ray.segments);
       const auto host_offsets_view = Kokkos::create_mirror_view_and_copy(
@@ -3758,8 +4009,9 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     if (top_level && profiler) profiler->end_total();
     return {device_segments, device_offsets};
   }
-  const std::vector<double> image_scales =
-      analytical_intensity_scales(options, frequencies);
+  const std::vector<double> image_scales = budget_policy
+      ? std::vector<double>(frequencies.size(), 0.0)
+      : analytical_intensity_scales(options, frequencies);
   const double domain_min = options.ray_bounds[0];
   const double domain_max = options.ray_bounds[1];
   const double base_step =
@@ -3811,12 +4063,12 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           state.origin, image.los, model.opaque_objects, domain_min,
           domain_max, state.visible_min);
       if (!state.visible) {
-        if (profiler && first_pilot_attempt) {
+        if (profiler && first_pilot_attempt && count_ray_geometry) {
           ++profiler->counters.occulted_rays;
         }
         continue;
       }
-      if (profiler && first_pilot_attempt) {
+      if (profiler && first_pilot_attempt && count_ray_geometry) {
         ++profiler->counters.visible_rays;
         if (profiler->detail) {
           profiler->ray(global_ray_offset + ray).visible = 1;
@@ -3826,14 +4078,8 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
 
       for (std::size_t base_index = 0; base_index < options.ray_samples;
            ++base_index) {
-        const double cell_lower =
-            domain_min + static_cast<double>(base_index) * base_step;
-        const double cell_upper =
-            base_index + 1 == options.ray_samples
-                ? domain_max
-                : domain_min + static_cast<double>(base_index + 1) * base_step;
-        const double lower = std::max(cell_lower, state.visible_min);
-        const double upper = cell_upper;
+        const auto [lower, upper] = initial_visible_interval(
+            options, base_index, state.visible_min, base_step);
         if (!(upper > lower)) {
           if (profiler) ++profiler->counters.discarded_visible_intervals;
           continue;
@@ -3865,9 +4111,8 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         if (profiler) ++profiler->counters.initial_quarter_point_requests;
         interval.pilot_indices.reserve(pilot_subdivisions);
         for (std::size_t pilot = 0; pilot < pilot_subdivisions; ++pilot) {
-          const double pilot_s =
-              lower + (static_cast<double>(pilot) + 0.5) *
-                          (upper - lower) / pilot_subdivisions;
+          const double pilot_s = initial_pilot_coordinate(
+              lower, upper, pilot, pilot_subdivisions);
           interval.pilot_indices.push_back(initial_positions.size());
           initial_positions.push_back(
               {state.origin.x + image.los.x * pilot_s,
@@ -3936,7 +4181,8 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
       const bool passes = refinement_criteria_pass(
           center, left, right, upper - lower, ray_length_cm,
           options.length_scale_cm, frequencies, contexts,
-          options.integration_tolerance, left_operations, right_operations,
+          budget_policy ? 1.0 : options.integration_tolerance,
+          left_operations, right_operations,
           missed_emission, true, profiler);
       if (profiler) {
         ++profiler->counters.refinement_trials;
@@ -4048,7 +4294,10 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         double foreground_transmission = 1.0;
         for (std::size_t i = intervals.size(); i > 0; --i) {
           AdaptiveContext& context = contexts[i - 1][frequency_index];
-          context.ray_intensity = ray_intensity;
+          context.ray_intensity = incoming_intensity;
+          context.ray_error_scale = budget_policy
+              ? budget_policy->value(frequency_index, incoming_intensity, false)
+              : ray_intensity;
           context.foreground_transmission = foreground_transmission;
           foreground_transmission *= context.pilot_interval_transmission;
         }
@@ -4209,7 +4458,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         contexts[ray] = build_segment_pilot_contexts(
             segments, frequencies, options.length_scale_cm, image_scales,
             profiler, rff_profile::OperatorPurpose::ReferenceContext,
-            &rays[ray].operator_cache);
+            &rays[ray].operator_cache, budget_policy);
         for (std::size_t segment = 0; segment < segments.size(); ++segment) {
           const AdaptiveSegment& current = segments[segment];
           const double middle =
@@ -4254,6 +4503,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         verified_caches[ray].resize_append(
             rays[ray].segments.size() * 2, frequencies.size());
       }
+      std::vector<double> required_budget(frequencies.size(), 0.0);
       for (const VerificationProbe& probe : probes) {
         if (profiler) {
           ++profiler->counters.reference_segments_inspected;
@@ -4289,14 +4539,16 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         const bool passes = refinement_criteria_pass(
             segment.sample, left, right, segment.upper - segment.lower,
             ray_length_cm, options.length_scale_cm, frequencies,
-            contexts[probe.ray][probe.segment], options.integration_tolerance,
+            contexts[probe.ray][probe.segment],
+            budget_policy ? 1.0 : options.integration_tolerance,
             left_operations, right_operations, missed_emission, false,
             profiler,
             rff_profile::OperatorPurpose::ReferenceVerificationCoarse,
             rff_profile::OperatorPurpose::ReferenceVerificationFine,
             &rays[probe.ray].operator_cache,
             &rays[probe.ray].segments,
-            probe.segment, &fine_construction_length);
+            probe.segment, &fine_construction_length,
+            diagnostics ? &required_budget : nullptr);
         for (std::size_t frequency_index = 0;
              frequency_index < frequencies.size(); ++frequency_index) {
           probe_caches[probe.ray].set(
@@ -4364,6 +4616,8 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         break;
       }
 
+      std::vector<double> discovered_emission(
+          budget_policy ? frequencies.size() : 0, 0.0);
       for (std::size_t ray = 0; ray < ray_count; ++ray) {
         if (rays[ray].segments.empty()) {
           continue;
@@ -4381,15 +4635,41 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
               options.length_scale_cm, profiler,
               rff_profile::OperatorPurpose::ProbeRayIntegration,
               &probe_caches[ray], frequency_index);
+          if (budget_policy &&
+              (!std::isfinite(current_intensity) || current_intensity < 0.0 ||
+               !std::isfinite(probe_intensity) || probe_intensity < 0.0)) {
+            throw std::runtime_error("invalid reference intensity estimate");
+          }
+          if (budget_policy && budget_policy->contributes_to_mean &&
+              budget_policy->image_mean[frequency_index] == 0.0) {
+            discovered_emission[frequency_index] =
+                std::max(current_intensity, probe_intensity);
+          }
           if (profiler) ++profiler->counters.global_intensity_comparisons;
-          const double budget =
-              options.integration_tolerance *
-              contexts[ray].front()[frequency_index].ray_intensity;
+          const double budget = budget_policy
+              ? budget_policy->value(frequency_index,
+                                     std::min(current_intensity, probe_intensity),
+                                     false)
+              : options.integration_tolerance *
+                    contexts[ray].front()[frequency_index].ray_error_scale;
+          if (diagnostics) {
+            diagnostics->reference[frequency_index] = current_intensity;
+            diagnostics->probe[frequency_index] = probe_intensity;
+            diagnostics->reference_budget[frequency_index] = budget;
+            diagnostics->reference_required[frequency_index] =
+                std::max(required_budget[frequency_index],
+                         std::abs(current_intensity - probe_intensity));
+          }
           if (std::abs(current_intensity - probe_intensity) > budget) {
             if (profiler) ++profiler->counters.global_intensity_comparison_failures;
             ray_needs_refinement[ray] = true;
           }
         }
+      }
+      if (budget_policy &&
+          std::any_of(discovered_emission.begin(), discovered_emission.end(),
+                      [](double value) { return value > 0.0; })) {
+        throw GlobalPilotEmissionDiscovered{std::move(discovered_emission)};
       }
 
       bool all_rays_converged = true;
@@ -4478,7 +4758,8 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     }
     const std::vector<std::vector<AdaptiveSegment>> selected_segments =
         compress_analytical_rays(model, image, options, rays, frequencies,
-                                 image_scales, profiler, global_ray_offset);
+                                 image_scales, profiler, global_ray_offset,
+                                 budget_policy, diagnostics);
 
     const auto ray_packing_start =
         profiler ? std::chrono::steady_clock::now()
@@ -4554,6 +4835,363 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     if (top_level && profiler) profiler->end_total();
     return {device_segments, device_offsets};
   }
+}
+
+std::vector<AdaptiveRaySamples> build_globally_normalized_rays(
+    const AnalyticalModel& model, const ImageGeometry& image,
+    const Options& options,
+    const std::vector<std::array<double, 2>>& ray_coordinates,
+    const std::vector<double>& frequencies, const std::vector<double>& weights,
+    rff_profile::LongitudinalProfiler* profiler) {
+  const std::size_t ray_count = ray_coordinates.size();
+  const std::size_t frequency_count = frequencies.size();
+  if (weights.size() != ray_count || ray_count == 0) {
+    throw std::runtime_error("invalid image quadrature weights");
+  }
+  CompensatedSum weight_sum;
+  for (const double weight : weights) {
+    if (!std::isfinite(weight) || weight < 0.0) {
+      throw std::runtime_error("image quadrature weights must be finite and non-negative");
+    }
+    weight_sum.add(weight);
+  }
+  const long double total_weight = weight_sum.value();
+  if (!(total_weight > 0.0L) || !std::isfinite(total_weight)) {
+    throw std::runtime_error("image quadrature weight sum must be finite and positive");
+  }
+  const auto pilot_start = std::chrono::steady_clock::now();
+  std::vector<std::vector<double>> pilot(ray_count,
+                                         std::vector<double>(frequency_count));
+  const double domain_min = options.ray_bounds[0];
+  const double domain_max = options.ray_bounds[1];
+  const double step = (domain_max - domain_min) / options.ray_samples;
+  if (!(step > 0.0) || !std::isfinite(step)) {
+    throw std::runtime_error("invalid global pilot interval length");
+  }
+  const auto evaluate_pilot = [&](const std::size_t subdivisions,
+                                  std::vector<std::vector<double>>& intensities) {
+    if (options.ray_samples >
+        std::numeric_limits<std::size_t>::max() / subdivisions) {
+      throw std::runtime_error("global pilot sample count overflows");
+    }
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      if (profiler) profiler->current_ray = ray;
+      const double u = ray_coordinates[ray][0];
+      const double v = ray_coordinates[ray][1];
+      const Vector3 origin{
+          image.u.x * u + image.v.x * v,
+          image.u.y * u + image.v.y * v,
+          image.u.z * u + image.v.z * v};
+      double visible_min = domain_min;
+      if (!visible_ray_interval(origin, image.los, model.opaque_objects,
+                                domain_min, domain_max, visible_min)) {
+        continue;
+      }
+      std::vector<Vector3> positions;
+      std::vector<double> lengths;
+      positions.reserve(options.ray_samples * subdivisions);
+      lengths.reserve(options.ray_samples * subdivisions);
+      for (std::size_t i = 0; i < options.ray_samples; ++i) {
+        const auto [lower, upper] = initial_visible_interval(
+            options, i, visible_min, step);
+        if (!(upper > lower)) continue;
+        for (std::size_t sub = 0; sub < subdivisions; ++sub) {
+          const double s = initial_pilot_coordinate(
+              lower, upper, sub, subdivisions);
+          positions.push_back({origin.x + image.los.x * s,
+                               origin.y + image.los.y * s,
+                               origin.z + image.los.z * s});
+          lengths.push_back((upper - lower) / subdivisions *
+                            options.length_scale_cm);
+        }
+      }
+      const auto samples = evaluate_analytical_samples(
+          model, positions, options, profiler,
+          rff_profile::AnalyticalStage::GlobalPilot);
+      for (std::size_t f = 0; f < frequency_count; ++f) {
+        double intensity = 0.0;
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+          const auto operation = segment_operator(
+              samples[i], frequencies[f], lengths[i], profiler,
+              rff_profile::OperatorPurpose::GlobalPilot);
+          intensity = operation.transmission * intensity +
+                      operation.source_contribution;
+        }
+        if (!std::isfinite(intensity) || intensity < 0.0) {
+          throw std::runtime_error("global pilot produced an invalid intensity");
+        }
+        intensities[ray][f] = intensity;
+      }
+      if (profiler) {
+        const std::uint64_t bytes = positions.capacity() * sizeof(Vector3) +
+            lengths.capacity() * sizeof(double) +
+            samples.capacity() * sizeof(FlowSample);
+        profiler->counters.global_pilot_extra_bytes =
+            std::max(profiler->counters.global_pilot_extra_bytes, bytes);
+      }
+    }
+  };
+  evaluate_pilot(1, pilot);
+  std::vector<double> initial_mean(frequency_count);
+  for (std::size_t f = 0; f < frequency_count; ++f) {
+    CompensatedSum sum;
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      sum.add(weighted_intensity(weights[ray], pilot[ray][f]));
+    }
+    initial_mean[f] = static_cast<double>(sum.value() / total_weight);
+    if (!std::isfinite(initial_mean[f]) || initial_mean[f] < 0.0 ||
+        (sum.value() > 0.0L && initial_mean[f] == 0.0)) {
+      throw std::runtime_error("invalid mean global pilot intensity");
+    }
+  }
+  std::vector<double> mean = initial_mean;
+  if (std::any_of(mean.begin(), mean.end(), [](double value) { return value == 0.0; })) {
+    std::vector<std::vector<double>> probe_pilot(
+        ray_count, std::vector<double>(frequency_count));
+    evaluate_pilot(2, probe_pilot);
+    if (profiler) {
+      profiler->counters.global_pilot_extra_bytes +=
+          ray_count * frequency_count * sizeof(double);
+    }
+    for (std::size_t f = 0; f < frequency_count; ++f) {
+      if (mean[f] != 0.0) continue;
+      CompensatedSum sum;
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        sum.add(weighted_intensity(weights[ray], probe_pilot[ray][f]));
+      }
+      mean[f] = static_cast<double>(sum.value() / total_weight);
+      if (!std::isfinite(mean[f]) || mean[f] < 0.0 ||
+          (sum.value() > 0.0L && mean[f] == 0.0)) {
+        throw std::runtime_error("invalid subdivided pilot intensity");
+      }
+    }
+    if (profiler) ++profiler->counters.global_normalization_passes;
+  }
+  if (profiler) {
+    profiler->record_stage(rff_profile::Stage::GlobalPilot,
+                           rff_profile::LongitudinalProfiler::duration_ns(pilot_start));
+  }
+  const double infinity = std::numeric_limits<double>::infinity();
+  std::vector<std::vector<double>> reference_caps(
+      ray_count, std::vector<double>(frequency_count, infinity));
+  std::vector<std::vector<double>> compression_caps(
+      ray_count, std::vector<double>(frequency_count, infinity));
+  std::vector<LongitudinalRayDiagnostics> diagnostics;
+  diagnostics.reserve(ray_count);
+  for (std::size_t ray = 0; ray < ray_count; ++ray) {
+    diagnostics.emplace_back(frequency_count);
+  }
+  std::vector<AdaptiveRaySamples> results(ray_count);
+  if (profiler) {
+    profiler->counters.global_normalization_payload_bytes =
+        ray_count * frequency_count * 10 * sizeof(double) +
+        ray_count * (sizeof(AdaptiveRaySamples) +
+                     sizeof(LongitudinalRayDiagnostics) +
+                     3 * sizeof(std::vector<double>)) +
+        3 * frequency_count * sizeof(double);
+  }
+  auto process_ray = [&](std::size_t ray, bool first_pass) {
+    if (profiler) profiler->current_ray = ray;
+    diagnostics[ray] = LongitudinalRayDiagnostics(frequency_count);
+    const LongitudinalRayBudget policy{
+        options, mean, reference_caps[ray], compression_caps[ray],
+        weights[ray] > 0.0};
+    results[ray] = build_adaptive_analytical_ray_samples(
+        model, image, options, {ray_coordinates[ray]}, frequencies,
+        profiler, false, ray, &policy, &diagnostics[ray], first_pass);
+  };
+  std::vector<bool> finished(ray_count, false);
+  const auto run_ray = [&](std::size_t ray, bool first_pass) {
+    for (std::size_t attempt = 0; attempt <= frequency_count; ++attempt) {
+      try {
+        process_ray(ray, first_pass);
+        finished[ray] = true;
+        return;
+      } catch (const GlobalPilotEmissionDiscovered& discovered) {
+        first_pass = false;
+        bool updated = false;
+        for (std::size_t f = 0; f < frequency_count; ++f) {
+          if (mean[f] != 0.0 || discovered.intensities[f] == 0.0) continue;
+          if (weights[ray] == 0.0) {
+            throw std::runtime_error(
+                "emission on a zero-weight ray has a zero global normalization");
+          }
+          for (std::size_t other = 0; other < ray_count; ++other) {
+            if (other == ray || !finished[other]) continue;
+            reference_caps[other][f] = std::min(
+                reference_caps[other][f], diagnostics[other].reference_budget[f]);
+            compression_caps[other][f] = std::min(
+                compression_caps[other][f], diagnostics[other].compression_budget[f]);
+          }
+          mean[f] = static_cast<double>(
+              weighted_intensity(weights[ray], discovered.intensities[f]) /
+              total_weight);
+          if (!(mean[f] > 0.0) || !std::isfinite(mean[f])) {
+            throw std::runtime_error("discovered emission has an invalid global mean");
+          }
+          updated = true;
+        }
+        if (!updated) {
+          throw std::runtime_error("failed to update the zero pilot normalization");
+        }
+        if (profiler) ++profiler->counters.global_normalization_passes;
+      }
+    }
+    throw std::runtime_error("global pilot emission discovery did not converge");
+  };
+  for (std::size_t ray = 0; ray < ray_count; ++ray) run_ray(ray, true);
+
+  constexpr std::size_t maximum_global_passes = 16;
+  bool converged = false;
+  for (std::size_t pass = 0; pass < maximum_global_passes; ++pass) {
+    if (profiler) ++profiler->counters.global_normalization_passes;
+    std::vector<CompensatedSum> probes(frequency_count);
+    std::vector<CompensatedSum> errors(frequency_count);
+    std::vector<CompensatedSum> budgets(frequency_count);
+    bool passes = true;
+    for (std::size_t f = 0; f < frequency_count; ++f) {
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        const auto& d = diagnostics[ray];
+        const double weight = weights[ray];
+        probes[f].add(weighted_intensity(weight, d.probe[f]));
+        errors[f].add(weighted_intensity(
+            weight, std::abs(d.reference[f] - d.probe[f])));
+        errors[f].add(weighted_intensity(
+            weight, std::abs(d.compressed[f] - d.reference[f])));
+        budgets[f].add(weighted_intensity(weight, d.reference_budget[f]));
+        budgets[f].add(weighted_intensity(weight, d.compression_budget[f]));
+      }
+      if (!std::isfinite(probes[f].value()) || !std::isfinite(errors[f].value()) ||
+          !std::isfinite(budgets[f].value())) {
+        throw std::runtime_error("non-finite posterior spectral diagnostic");
+      }
+      const long double limit = options.integration_tolerance * probes[f].value();
+      if (errors[f].value() > limit || budgets[f].value() > limit) passes = false;
+      if (mean[f] == 0.0 && probes[f].value() > 0.0L) passes = false;
+    }
+    if (passes) {
+      converged = true;
+      break;
+    }
+    for (std::size_t f = 0; f < frequency_count; ++f) {
+      mean[f] = static_cast<double>(probes[f].value() / total_weight);
+      if (!std::isfinite(mean[f]) || mean[f] < 0.0 ||
+          (probes[f].value() > 0.0L && mean[f] == 0.0)) {
+        throw std::runtime_error("invalid posterior mean intensity");
+      }
+      CompensatedSum proposed;
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        const LongitudinalRayBudget policy{
+            options, mean, reference_caps[ray], compression_caps[ray],
+            weights[ray] > 0.0};
+        auto& d = diagnostics[ray];
+        reference_caps[ray][f] = std::min(
+            d.reference_budget[f],
+            policy.value(f, std::min(d.reference[f], d.probe[f]), false));
+        compression_caps[ray][f] = std::min(
+            d.compression_budget[f],
+            policy.value(f, d.reference[f], true));
+        proposed.add(weighted_intensity(weights[ray], reference_caps[ray][f]));
+        proposed.add(weighted_intensity(weights[ray], compression_caps[ray][f]));
+      }
+      const long double limit = options.integration_tolerance * probes[f].value();
+      if (proposed.value() > limit) {
+        const long double factor = limit / proposed.value();
+        for (std::size_t ray = 0; ray < ray_count; ++ray) {
+          reference_caps[ray][f] = std::nextafter(
+              static_cast<double>(reference_caps[ray][f] * factor), 0.0);
+          compression_caps[ray][f] = std::nextafter(
+              static_cast<double>(compression_caps[ray][f] * factor), 0.0);
+        }
+      }
+    }
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      bool reverify = false;
+      const LongitudinalRayBudget policy{
+          options, mean, reference_caps[ray], compression_caps[ray],
+          weights[ray] > 0.0};
+      for (std::size_t f = 0; f < frequency_count; ++f) {
+        auto& d = diagnostics[ray];
+        const double ref_budget = policy.value(
+            f, std::min(d.reference[f], d.probe[f]), false);
+        const double comp_budget = policy.value(f, d.reference[f], true);
+        if (d.reference_required[f] > ref_budget ||
+            std::abs(d.compressed[f] - d.reference[f]) > comp_budget ||
+            d.compression_required[f] > comp_budget) {
+          reverify = true;
+        }
+        d.reference_budget[f] = ref_budget;
+        d.compression_budget[f] = comp_budget;
+      }
+      if (reverify) {
+        if (profiler) ++profiler->counters.posterior_rays_reverified;
+        run_ray(ray, false);
+      }
+    }
+  }
+  if (!converged) {
+    throw std::runtime_error("global longitudinal error budget did not converge");
+  }
+  if (profiler) {
+    profiler->counters.converged_reference_rays = ray_count;
+    profiler->counters.final_reference_segments = 0;
+    profiler->counters.reference_segments_before_compression = 0;
+    profiler->counters.final_retained_segments = 0;
+    for (const auto& d : diagnostics) {
+      profiler->counters.final_reference_segments += d.reference_segments;
+      profiler->counters.reference_segments_before_compression += d.reference_segments;
+      profiler->counters.final_retained_segments += d.selected_segments;
+    }
+    profiler->counters.global_pilot_extra_bytes +=
+        ray_count * frequency_count * sizeof(double);
+    profiler->spectral_errors.resize(frequency_count);
+    const auto checked_diagnostic = [](long double value) {
+      const double result = static_cast<double>(value);
+      if (!std::isfinite(result) || (value != 0.0L && result == 0.0)) {
+        throw std::runtime_error("spectral diagnostic is outside the double range");
+      }
+      return result;
+    };
+    for (std::size_t f = 0; f < frequency_count; ++f) {
+      auto& report = profiler->spectral_errors[f];
+      report.frequency = frequencies[f];
+      report.initial_mean = initial_mean[f];
+      CompensatedSum p, r, q, c, er, ec, rb, cb;
+      std::size_t absolute_rays = 0;
+      for (std::size_t ray = 0; ray < ray_count; ++ray) {
+        const auto& d = diagnostics[ray];
+        const double weight = weights[ray];
+        p.add(weighted_intensity(weight, pilot[ray][f]));
+        r.add(weighted_intensity(weight, d.reference[f]));
+        q.add(weighted_intensity(weight, d.probe[f]));
+        c.add(weighted_intensity(weight, d.compressed[f]));
+        er.add(weighted_intensity(weight, std::abs(d.reference[f] - d.probe[f])));
+        ec.add(weighted_intensity(weight, std::abs(d.compressed[f] - d.reference[f])));
+        rb.add(weighted_intensity(weight, d.reference_budget[f]));
+        cb.add(weighted_intensity(weight, d.compression_budget[f]));
+        if (options.longitudinal_absolute_budget_fraction * mean[f] >
+            (1.0 - options.longitudinal_absolute_budget_fraction) *
+                std::min(d.reference[f], d.probe[f])) {
+          ++absolute_rays;
+        }
+      }
+      report.posterior_mean = checked_diagnostic(q.value() / total_weight);
+      report.pilot = checked_diagnostic(p.value());
+      report.reference = checked_diagnostic(r.value());
+      report.probe = checked_diagnostic(q.value());
+      report.compressed = checked_diagnostic(c.value());
+      report.reference_discrepancy = checked_diagnostic(er.value());
+      report.compression_discrepancy = checked_diagnostic(ec.value());
+      report.reference_budget = checked_diagnostic(rb.value());
+      report.compression_budget = checked_diagnostic(cb.value());
+      report.allocated_budget = checked_diagnostic(rb.value() + cb.value());
+      report.relative_discrepancy = q.value() > 0.0L
+          ? checked_diagnostic((er.value() + ec.value()) / q.value()) : 0.0;
+      report.signed_discrepancy = checked_diagnostic(c.value() - q.value());
+      report.absolute_ray_fraction = static_cast<double>(absolute_rays) / ray_count;
+    }
+  }
+  return results;
 }
 
 AdaptiveRaySamples build_analytical_ray_samples(
@@ -5103,6 +5741,14 @@ void write_analytical_spectrum(
   if (options.adaptive_longitudinal) {
     out << "# integration_tolerance: " << options.integration_tolerance << '\n';
     out << "# adaptive_reference_frequency_spacing_decades: 0.5\n";
+    out << "# longitudinal_error_normalization: "
+        << options.longitudinal_error_normalization << '\n';
+    out << "# longitudinal_absolute_budget_fraction: "
+        << options.longitudinal_absolute_budget_fraction << '\n';
+    out << "# longitudinal_compression_budget_fraction: "
+        << options.longitudinal_compression_budget_fraction << '\n';
+    out << "# relative_intensity_threshold: "
+        << options.relative_intensity_threshold << '\n';
   }
   out << "# line_of_sight: " << image.los.x << ',' << image.los.y << ','
       << image.los.z << '\n';
@@ -5141,6 +5787,17 @@ void run_analytical(const Options& options) {
           stream << std::setprecision(17) << value;
           return stream.str();
         }(options.integration_tolerance);
+    profiler_context->longitudinal_error_normalization =
+        options.longitudinal_error_normalization;
+    const auto precise = [](double value) {
+      std::ostringstream stream;
+      stream << std::setprecision(17) << value;
+      return stream.str();
+    };
+    profiler_context->longitudinal_absolute_budget_fraction =
+        precise(options.longitudinal_absolute_budget_fraction);
+    profiler_context->longitudinal_compression_budget_fraction =
+        precise(options.longitudinal_compression_budget_fraction);
     profiler_context->number_density_scale =
         [] (double value) {
           std::ostringstream stream;

@@ -35,6 +35,7 @@ enum class Stage : std::size_t {
   RayPacking,
   GlobalPacking,
   Other,
+  GlobalPilot,
   Count
 };
 
@@ -43,6 +44,7 @@ enum class AnalyticalStage : std::size_t {
   RecursiveRefinement,
   ReferenceVerification,
   Compression,
+  GlobalPilot,
   Count
 };
 
@@ -61,6 +63,7 @@ enum class OperatorPurpose : std::size_t {
   FinalCompressionVerification,
   FinalCompressionReference,
   FinalCompressionCandidate,
+  GlobalPilot,
   Count
 };
 
@@ -78,7 +81,30 @@ struct BatchStats {
   std::uint64_t max_batch = 0;
 };
 
+struct SpectralErrorDiagnostic {
+  double frequency = 0.0;
+  double initial_mean = 0.0;
+  double posterior_mean = 0.0;
+  double pilot = 0.0;
+  double reference = 0.0;
+  double probe = 0.0;
+  double compressed = 0.0;
+  double reference_discrepancy = 0.0;
+  double compression_discrepancy = 0.0;
+  double reference_budget = 0.0;
+  double compression_budget = 0.0;
+  double allocated_budget = 0.0;
+  double relative_discrepancy = 0.0;
+  double signed_discrepancy = 0.0;
+  double absolute_ray_fraction = 0.0;
+};
+
 struct LongitudinalCounters {
+  std::uint64_t global_normalization_passes = 0;
+  std::uint64_t posterior_rays_reverified = 0;
+  std::uint64_t global_pilot_extra_bytes = 0;
+  std::uint64_t global_normalization_payload_bytes = 0;
+  std::uint64_t peak_compression_budget_scratch_bytes = 0;
   std::uint64_t rays_submitted = 0;
   std::uint64_t visible_rays = 0;
   std::uint64_t occulted_rays = 0;
@@ -212,6 +238,7 @@ class LongitudinalProfiler {
   std::array<BatchStats, static_cast<std::size_t>(AnalyticalStage::Count)>
       analytical_stages{};
   std::vector<RayProfile> rays;
+  std::vector<SpectralErrorDiagnostic> spectral_errors;
   std::uint64_t total_seconds_ns = 0;
   std::uint64_t other_seconds_ns = 0;
   std::size_t current_ray = 0;
@@ -220,6 +247,9 @@ class LongitudinalProfiler {
   std::string image_bounds;
   std::uint64_t initial_ray_samples = 0;
   std::string integration_tolerance;
+  std::string longitudinal_error_normalization;
+  std::string longitudinal_absolute_budget_fraction;
+  std::string longitudinal_compression_budget_fraction;
   std::string number_density_scale;
   std::string temperature_scale;
   std::string length_scale_cm;
@@ -303,14 +333,14 @@ inline const char* stage_name(Stage stage) {
   static const char* names[] = {
       "ray_geometry", "initial_sampling", "pilot_integration",
       "adaptive_refinement", "reference_verification", "compression",
-      "ray_packing", "global_packing", "other"};
+      "ray_packing", "global_packing", "other", "global_pilot"};
   return names[static_cast<std::size_t>(stage)];
 }
 
 inline const char* analytical_stage_name(AnalyticalStage stage) {
   static const char* names[] = {
       "initial_pilot", "recursive_adaptive_refinement",
-      "reference_ray_verification", "longitudinal_compression"};
+      "reference_ray_verification", "longitudinal_compression", "global_pilot"};
   return names[static_cast<std::size_t>(stage)];
 }
 
@@ -330,6 +360,12 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
   out << "metadata,image_bounds,all," << csv_escape(image_bounds) << '\n';
   out << "metadata,initial_ray_samples,all," << initial_ray_samples << '\n';
   out << "metadata,integration_tolerance,all," << integration_tolerance << '\n';
+  out << "metadata,longitudinal_error_normalization,all,"
+      << csv_escape(longitudinal_error_normalization) << '\n';
+  out << "metadata,longitudinal_absolute_budget_fraction,all,"
+      << longitudinal_absolute_budget_fraction << '\n';
+  out << "metadata,longitudinal_compression_budget_fraction,all,"
+      << longitudinal_compression_budget_fraction << '\n';
   out << "metadata,n0,all," << number_density_scale << '\n';
   out << "metadata,temperature0,all," << temperature_scale << '\n';
   out << "metadata,length0_cm,all," << length_scale_cm << '\n';
@@ -345,6 +381,11 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
   out << "counter," #name ",all," << counters.name << '\n'
 
   RFF_PROFILE_COUNTER(rays_submitted);
+  RFF_PROFILE_COUNTER(global_normalization_passes);
+  RFF_PROFILE_COUNTER(posterior_rays_reverified);
+  RFF_PROFILE_COUNTER(global_pilot_extra_bytes);
+  RFF_PROFILE_COUNTER(global_normalization_payload_bytes);
+  RFF_PROFILE_COUNTER(peak_compression_budget_scratch_bytes);
   RFF_PROFILE_COUNTER(visible_rays);
   RFF_PROFILE_COUNTER(occulted_rays);
   RFF_PROFILE_COUNTER(pilot_attempts);
@@ -441,7 +482,8 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
       "compression_candidate",
       "final_compression_verification",
       "final_compression_reference",
-      "final_compression_candidate"};
+      "final_compression_candidate",
+      "global_pilot"};
   for (std::size_t i = 0;
        i < static_cast<std::size_t>(OperatorPurpose::Count); ++i) {
     out << "operator_purpose_requests," << operator_purpose_names[i] << ",all,"
@@ -541,6 +583,26 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
         << ";min_batch=" << stats.min_batch
         << ";max_batch=" << stats.max_batch
         << ";inclusive_ns=" << stats.inclusive_seconds_ns << '\n';
+  }
+  for (const auto& diagnostic : spectral_errors) {
+#define RFF_SPECTRAL(field) \
+    out << "spectral_diagnostic," #field "," << diagnostic.frequency << ',' \
+        << diagnostic.field << '\n'
+    RFF_SPECTRAL(initial_mean);
+    RFF_SPECTRAL(posterior_mean);
+    RFF_SPECTRAL(pilot);
+    RFF_SPECTRAL(reference);
+    RFF_SPECTRAL(probe);
+    RFF_SPECTRAL(compressed);
+    RFF_SPECTRAL(reference_discrepancy);
+    RFF_SPECTRAL(compression_discrepancy);
+    RFF_SPECTRAL(reference_budget);
+    RFF_SPECTRAL(compression_budget);
+    RFF_SPECTRAL(allocated_budget);
+    RFF_SPECTRAL(relative_discrepancy);
+    RFF_SPECTRAL(signed_discrepancy);
+    RFF_SPECTRAL(absolute_ray_fraction);
+#undef RFF_SPECTRAL
   }
   if (detail) {
     for (const RayProfile& ray_profile : rays) {
