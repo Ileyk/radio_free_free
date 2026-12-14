@@ -398,7 +398,71 @@ For N = 100 and M = 7 the zero-based indices are 0, 17, 33, 50, 66, 83, 99.
 Choose a larger M when extending the frequency range to maintain similar
 logarithmic spacing.
 
-`rff-transfer` also writes one legacy VTK `POLYDATA` stop surface per reference
+### Adaptive transverse integration
+
+`--adaptive-transverse` enables a common multi-frequency quadtree; it is off by
+default. `--image-resolution` specifies the root grid, while the screen and
+longitudinal bounds remain fixed. Each terminal cell compares its centre ray
+with four child-centre rays. The accepted contribution uses the four children;
+absolute local discrepancies are summed across the screen at the selected
+reference frequencies. The solver independently refines the effective
+quadrature once more and retains that finer quadrature only if verification
+passes. All output frequencies use the same validated rays and longitudinal
+segments; non-reference frequencies are not independently checked.
+
+```ini
+[transverse]
+adaptive_transverse = true
+relative_tolerance = 1e-3
+absolute_tolerance = 0
+minimum_depth = 0
+maximum_depth = 12
+refinement_batch_size = 64
+maximum_ray_count = 2000000
+error_safety_factor = 1
+verify_convergence = true
+verify_shifted_sampling = true
+opaque_boundary_minimum_depth = 4
+```
+
+The absolute tolerance is in `erg s^-1 Hz^-1`; the relative budget is
+multiplied by the current integrated spectrum. The effective quadrature depth
+includes the independently verified subdivision. Depth and unique-ray limits
+cause an explicit failure if verification cannot finish. Independent
+verification is required; setting `verify_convergence = false` is rejected when
+adaptive transverse integration is enabled. Command-line options use the
+`--transverse-` prefix; use `--no-transverse-shifted-verification` to disable
+the deterministic shifted probe.
+Shifted probes require one additional depth beyond the candidate final
+quadrature and also obey the maximum-depth limit.
+
+Opaque-object projection bounds trigger mandatory refinement to the configured
+depth. The bounds are conservative and may refine cells beyond the actual
+silhouette. Minimum depth applies across the screen and is important for
+compact emission missed by point samples. Neither it nor shifted sampling can
+guarantee detection of arbitrary unresolved structures. Independently vary
+minimum depth, transverse and longitudinal tolerances, reference-frequency
+count, and both domain bounds.
+
+Exploratory rays use provisional longitudinal normalizations. Before
+acceptance, the complete coarse, fine, and independent verification
+quadratures are separately reconstructed with their actual physical area
+weights and the configured longitudinal normalization. This correctness-first
+approach can be expensive, especially with tight tolerances.
+
+The spectrum metadata records the final partition and reference frequencies.
+`<stem>_transverse_diagnostics.csv` reports per-reference-frequency errors;
+`<stem>_transverse_profile.csv` reports work, inclusive timings and estimated
+cached-segment payload. `<stem>_transverse.vtk` contains terminal quads and
+their reference-frequency indicators. Adaptive stop-surface files are VTK point
+clouds, not regularly connected surfaces. With longitudinal profiling enabled,
+the requested profile contains the final weighted quadrature; cumulative
+exploratory work is written separately to
+`<stem>_transverse_exploration_longitudinal.csv`. Profiling repeats the final
+weighted longitudinal reconstruction to isolate its report from exploratory
+and verification work, and checks that its reference intensities are unchanged.
+
+For regular screens, `rff-transfer` also writes one legacy VTK `POLYDATA` stop surface per reference
 frequency beside the spectrum CSV, whether longitudinal integration is
 uniform or adaptive:
 `<spectrum-stem>_stop_surface_000.vtk`, and so on. Each vertex is the 3D

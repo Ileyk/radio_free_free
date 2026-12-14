@@ -21,6 +21,9 @@ void test_reference_frequencies() {
   options.reference_frequency_count = 7;
   const auto grid = spectrum_frequencies(options);
   const auto refs = adaptive_reference_frequencies(options);
+  require(adaptive_reference_frequency_indices(options) ==
+              std::vector<std::size_t>{0, 17, 33, 50, 66, 83, 99},
+          "reference spectrum indices differ");
   require(refs == std::vector<double>{grid[0], grid[17], grid[33], grid[50],
                                       grid[66], grid[83], grid[99]},
           "references must be the nearest spectrum entries");
@@ -179,6 +182,52 @@ void compare_partitions(const char* parameter_file, bool expect_fallback) {
   Options options = parse_parameter_file(parameter_file);
   const AnalyticalModel model(options.input);
   const ImageGeometry image = make_image_geometry(options);
+  {
+    Options fixed = options;
+    fixed.adaptive_longitudinal = false;
+    fixed.number_density_scale = 1e10;
+    const std::vector<std::array<double, 2>> irregular{
+        {-0.9, 0.1}, {0.15, -0.65}, {0.7, 0.4},
+        {0.1, 0.9}, {-0.2, -0.4}, {0.53, -0.32}};
+    const auto samples = build_analytical_ray_samples(model, image, fixed, irregular);
+    auto rectangular = image;
+    rectangular.nx = 2;
+    rectangular.ny = 3;
+    for (const double frequency : adaptive_reference_frequencies(options)) {
+      StopLocationView ray_stops("ray_stops", irregular.size());
+      StopLocationView image_stops("image_stops", irregular.size());
+      const auto rays = compute_adaptive_ray_intensities(
+          samples, frequency, fixed.length_scale_cm, 1e-3, ray_stops);
+      const auto regular = compute_adaptive_image(
+          samples, rectangular, frequency, fixed.length_scale_cm, 1e-3,
+          image_stops);
+      const auto host_rays =
+          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), rays);
+      const auto host_image =
+          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), regular);
+      const auto host_ray_stops =
+          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ray_stops);
+      const auto host_image_stops =
+          Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), image_stops);
+      for (std::size_t ray = 0; ray < irregular.size(); ++ray) {
+        require(host_rays(ray) == host_image(ray / 3, ray % 3),
+                "arbitrary-ray intensity differs from regular image");
+        require(host_ray_stops(ray) == host_image_stops(ray) ||
+                    (std::isnan(host_ray_stops(ray)) &&
+                     std::isnan(host_image_stops(ray))),
+                "arbitrary-ray cutoff differs from regular image");
+      }
+    }
+    bool rejected = false;
+    try {
+      compute_adaptive_ray_intensities(
+          samples, options.frequency_min, fixed.length_scale_cm, 1e-3,
+          StopLocationView("wrong_stop_count", 1));
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    require(rejected, "mismatched arbitrary-ray cutoff view was accepted");
+  }
   const auto coordinates = regular_image_ray_coordinates(image);
   const auto frequencies = adaptive_reference_frequencies(options);
   rff_profile::LongitudinalProfiler cached_profile, uncached_profile;
@@ -246,6 +295,13 @@ void compare_partitions(const char* parameter_file, bool expect_fallback) {
                                    frequencies, {1.0}, &first);
     build_globally_normalized_rays(model, image, options, {weighted_rays[1]},
                                    frequencies, {1.0}, &second);
+    rff_profile::LongitudinalProfiler packed_profile;
+    const std::vector<double> weights{1.0, 3.0};
+    std::vector<LongitudinalRayDiagnostics> packed_diagnostics;
+    build_analytical_ray_samples(model, image, options, weighted_rays,
+                                 &packed_profile, &weights, &packed_diagnostics);
+    require(packed_diagnostics.size() == weighted_rays.size(),
+            "packed ray diagnostics are missing");
     for (std::size_t f = 0; f < frequencies.size(); ++f) {
       require(first.spectral_errors[f].pilot != second.spectral_errors[f].pilot,
               "weighted fixture must have unequal ray intensities");
@@ -254,6 +310,12 @@ void compare_partitions(const char* parameter_file, bool expect_fallback) {
       const auto actual = combined.spectral_errors[f].initial_mean;
       require(std::abs(actual - expected) <= std::abs(expected) * 1e-14,
               "unequal quadrature weights produced an incorrect mean");
+      require(packed_profile.spectral_errors[f].initial_mean == actual,
+              "packed ray builder ignored supplied quadrature weights");
+      for (const auto& diagnostic : packed_diagnostics) {
+        require(diagnostic.reference_required[f] <= diagnostic.reference_budget[f],
+                "packed ray diagnostics exceed reference budget");
+      }
       require(combined.spectral_errors[f].compression_discrepancy == 0.0,
               "zero compression budget changed the reference ray");
     }

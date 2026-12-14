@@ -1,6 +1,8 @@
 #include <Kokkos_Core.hpp>
 #include <Python.h>
 #include "longitudinal_profiler.hpp"
+#include "quadrature.hpp"
+#include "transverse_quadtree.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +16,9 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -112,6 +116,17 @@ struct Options {
   double theta_deg = 0.0;
   double phi_deg = 0.0;
   bool adaptive_longitudinal = false;
+  bool adaptive_transverse = false;
+  double transverse_relative_tolerance = 1e-3;
+  double transverse_absolute_tolerance = 0.0;
+  double transverse_error_safety_factor = 1.0;
+  std::size_t transverse_minimum_depth = 0;
+  std::size_t transverse_maximum_depth = 12;
+  std::size_t transverse_refinement_batch_size = 64;
+  std::size_t transverse_maximum_rays = 2000000;
+  std::size_t transverse_opaque_boundary_minimum_depth = 4;
+  bool transverse_verify_convergence = true;
+  bool transverse_verify_shifted_sampling = true;
   bool integration_tolerance_given = false;
   bool image_resolution_given = false;
   bool ray_samples_given = false;
@@ -628,31 +643,8 @@ struct GlobalPilotEmissionDiscovered {
   std::vector<double> intensities;
 };
 
-struct CompensatedSum {
-  long double sum = 0.0L;
-  long double correction = 0.0L;
-
-  void add(long double value) {
-    const long double next = sum + value;
-    correction += std::abs(sum) >= std::abs(value)
-        ? (sum - next) + value : (value - next) + sum;
-    sum = next;
-  }
-
-  long double value() const { return sum + correction; }
-};
-
-long double weighted_intensity(double weight, double intensity) {
-  if (!std::isfinite(intensity) || intensity < 0.0) {
-    throw std::runtime_error("invalid weighted intensity");
-  }
-  const long double product = static_cast<long double>(weight) * intensity;
-  if (!std::isfinite(product) ||
-      (weight > 0.0 && intensity > 0.0 && product == 0.0L)) {
-    throw std::runtime_error("weighted intensity is outside the available range");
-  }
-  return product;
-}
+using rff::CompensatedSum;
+using rff::weighted_intensity;
 
 struct AdaptiveRaySamples {
   AdaptiveSegmentView segments;
@@ -678,8 +670,18 @@ void usage(std::ostream& out) {
          "  Longitudinal error: [--longitudinal-error-normalization MODE]"
          " [--longitudinal-absolute-budget-fraction 0..1]"
          " [--longitudinal-compression-budget-fraction 0..<1]\n"
+         "  Transverse: [--adaptive-transverse]"
+         " [--transverse-relative-tolerance VALUE]"
+         " [--transverse-absolute-tolerance VALUE]"
+         " [--transverse-minimum-depth N] [--transverse-maximum-depth N]"
+         " [--transverse-refinement-batch-size N] [--transverse-maximum-rays N]"
+         " [--transverse-error-safety-factor VALUE]"
+         " [--transverse-opaque-boundary-minimum-depth N]"
+         " [--transverse-verify-convergence true|false]"
+         " [--transverse-verify-shifted-sampling true|false]"
+         " [--no-transverse-shifted-verification]\n"
          "  Config file sections: [model], [output], [physics], [spectrum],"
-         " [rays], [screen], [integration]\n"
+         " [rays], [screen], [integration], [transverse]\n"
          "  Profiling: [--longitudinal-profile PATH]"
          " [--longitudinal-profile-detail]\n"
          "  Cache: [--disable-longitudinal-operator-cache]\n"
@@ -845,6 +847,14 @@ Options parse_command_line_options(int argc, char** argv) {
       options.adaptive_longitudinal = true;
       continue;
     }
+    if (key == "--adaptive-transverse") {
+      options.adaptive_transverse = true;
+      continue;
+    }
+    if (key == "--no-transverse-shifted-verification") {
+      options.transverse_verify_shifted_sampling = false;
+      continue;
+    }
     if (key == "--disable-longitudinal-operator-cache") {
       options.disable_longitudinal_operator_cache = true;
       continue;
@@ -925,6 +935,33 @@ Options parse_command_line_options(int argc, char** argv) {
     } else if (key == "--integration-tolerance") {
       options.integration_tolerance = parse_positive(value, key);
       options.integration_tolerance_given = true;
+    } else if (key == "--transverse-relative-tolerance") {
+      options.transverse_relative_tolerance = parse_finite(value, key);
+    } else if (key == "--transverse-absolute-tolerance") {
+      options.transverse_absolute_tolerance = parse_finite(value, key);
+    } else if (key == "--transverse-minimum-depth") {
+      options.transverse_minimum_depth = parse_integer_at_least(value, key, 0);
+    } else if (key == "--transverse-maximum-depth") {
+      options.transverse_maximum_depth = parse_integer_at_least(value, key, 1);
+    } else if (key == "--transverse-refinement-batch-size") {
+      options.transverse_refinement_batch_size = parse_integer_at_least(value, key, 1);
+    } else if (key == "--transverse-maximum-rays") {
+      options.transverse_maximum_rays = parse_integer_at_least(value, key, 1);
+    } else if (key == "--transverse-error-safety-factor") {
+      options.transverse_error_safety_factor = parse_positive(value, key);
+    } else if (key == "--transverse-opaque-boundary-minimum-depth") {
+      options.transverse_opaque_boundary_minimum_depth =
+          parse_integer_at_least(value, key, 0);
+    } else if (key == "--transverse-verify-convergence" ||
+               key == "--transverse-verify-shifted-sampling") {
+      if (value != "true" && value != "false") {
+        throw std::invalid_argument(key + " must be true or false");
+      }
+      if (key == "--transverse-verify-convergence") {
+        options.transverse_verify_convergence = value == "true";
+      } else {
+        options.transverse_verify_shifted_sampling = value == "true";
+      }
     } else if (key == "--longitudinal-error-normalization") {
       options.longitudinal_error_normalization = value;
     } else if (key == "--longitudinal-absolute-budget-fraction") {
@@ -979,6 +1016,19 @@ Options parse_command_line_options(int argc, char** argv) {
   }
   if (options.integration_tolerance >= 1.0) {
     throw std::invalid_argument("--integration-tolerance must be less than one");
+  }
+  if (options.transverse_relative_tolerance < 0.0 ||
+      options.transverse_absolute_tolerance < 0.0 ||
+      options.transverse_maximum_depth > 30 ||
+      options.transverse_minimum_depth > options.transverse_maximum_depth ||
+      options.transverse_opaque_boundary_minimum_depth >
+          options.transverse_maximum_depth ||
+      (options.adaptive_transverse && options.transverse_maximum_depth < 2)) {
+    throw std::invalid_argument("invalid transverse tolerance or refinement depth");
+  }
+  if (options.adaptive_transverse && !options.transverse_verify_convergence) {
+    throw std::invalid_argument(
+        "adaptive transverse integration requires independent verification");
   }
   if (options.longitudinal_error_normalization != "legacy_slab" &&
       options.longitudinal_error_normalization != "pilot_image_mean") {
@@ -1048,6 +1098,20 @@ Options parse_command_line_options(int argc, char** argv) {
             "model or configuration output");
       }
     }
+    if (options.adaptive_transverse) {
+      const auto spectrum =
+          std::filesystem::absolute(options.output).lexically_normal();
+      for (const char* suffix : {"_transverse.vtk",
+                                 "_transverse_diagnostics.csv",
+                                 "_transverse_profile.csv",
+                                 "_transverse_exploration_longitudinal.csv"}) {
+        if (profile == spectrum.parent_path() /
+                           (spectrum.stem().string() + suffix)) {
+          throw std::invalid_argument(
+              "--longitudinal-profile must not overwrite transverse output");
+        }
+      }
+    }
     const std::filesystem::path spectrum_stem =
         std::filesystem::absolute(options.output).lexically_normal().stem();
     const std::filesystem::path profile_stem = profile.stem();
@@ -1082,6 +1146,12 @@ Options parse_parameter_file(const std::string& path) {
                        "longitudinal_profile",
                        "longitudinal_profile_detail",
                        "disable_longitudinal_operator_cache"}},
+      {"transverse", {"adaptive_transverse", "relative_tolerance",
+                      "absolute_tolerance", "minimum_depth", "maximum_depth",
+                      "refinement_batch_size", "maximum_ray_count",
+                      "error_safety_factor", "verify_convergence",
+                      "verify_shifted_sampling",
+                      "opaque_boundary_minimum_depth"}},
   };
   for (const auto& section : sections) {
     const auto allowed_section = allowed.find(section.first);
@@ -1165,6 +1235,45 @@ Options parse_parameter_file(const std::string& path) {
                          "--longitudinal-absolute-budget-fraction");
   append_optional_scalar("integration", "longitudinal_compression_budget_fraction",
                          "--longitudinal-compression-budget-fraction");
+  append_optional_scalar("transverse", "relative_tolerance",
+                         "--transverse-relative-tolerance");
+  append_optional_scalar("transverse", "absolute_tolerance",
+                         "--transverse-absolute-tolerance");
+  append_optional_scalar("transverse", "minimum_depth",
+                         "--transverse-minimum-depth");
+  append_optional_scalar("transverse", "maximum_depth",
+                         "--transverse-maximum-depth");
+  append_optional_scalar("transverse", "refinement_batch_size",
+                         "--transverse-refinement-batch-size");
+  append_optional_scalar("transverse", "maximum_ray_count",
+                         "--transverse-maximum-rays");
+  append_optional_scalar("transverse", "error_safety_factor",
+                         "--transverse-error-safety-factor");
+  append_optional_scalar("transverse", "opaque_boundary_minimum_depth",
+                         "--transverse-opaque-boundary-minimum-depth");
+  const auto transverse = sections.find("transverse");
+  if (transverse != sections.end()) {
+    const auto flag = [&](const char* name, bool default_value) {
+      const auto it = transverse->second.find(name);
+      if (it == transverse->second.end()) return default_value;
+      if (it->second == "true") return true;
+      if (it->second == "false") return false;
+      throw std::runtime_error(std::string("transverse.") + name +
+                               " must be true or false");
+    };
+    if (flag("adaptive_transverse", false)) {
+      arguments.emplace_back("--adaptive-transverse");
+      if (!flag("verify_convergence", true)) {
+        throw std::runtime_error(
+            "adaptive transverse integration requires independent verification");
+      }
+    } else {
+      flag("verify_convergence", true);
+    }
+    if (!flag("verify_shifted_sampling", true)) {
+      arguments.emplace_back("--no-transverse-shifted-verification");
+    }
+  }
   const auto integration_profile = sections.find("integration");
   if (integration_profile != sections.end()) {
     const auto profile_path =
@@ -2766,17 +2875,26 @@ std::vector<double> spectrum_frequencies(const Options& options) {
   return frequencies;
 }
 
-std::vector<double> adaptive_reference_frequencies(const Options& options) {
-  const auto spectrum = spectrum_frequencies(options);
+std::vector<std::size_t> adaptive_reference_frequency_indices(
+    const Options& options) {
   const auto count = options.reference_frequency_count;
-  std::vector<double> references;
-  references.reserve(count);
+  std::vector<std::size_t> indices;
+  indices.reserve(count);
   // Round each ideal log-grid index independently, breaking ties upward.
   for (std::size_t i = 0; i < count; ++i) {
     const auto index = static_cast<std::size_t>(std::round(
-        static_cast<long double>(i) * (spectrum.size() - 1) / (count - 1)));
-    references.push_back(spectrum[index]);
+        static_cast<long double>(i) * (options.frequency_count - 1) / (count - 1)));
+    indices.push_back(index);
   }
+  return indices;
+}
+
+std::vector<double> adaptive_reference_frequencies(const Options& options) {
+  const auto spectrum = spectrum_frequencies(options);
+  const auto indices = adaptive_reference_frequency_indices(options);
+  std::vector<double> references;
+  references.reserve(indices.size());
+  for (const auto index : indices) references.push_back(spectrum[index]);
   return references;
 }
 
@@ -3553,7 +3671,8 @@ std::vector<AdaptiveRaySamples> build_globally_normalized_rays(
     const Options& options,
     const std::vector<std::array<double, 2>>& ray_coordinates,
     const std::vector<double>& frequencies, const std::vector<double>& weights,
-    rff_profile::LongitudinalProfiler* profiler);
+    rff_profile::LongitudinalProfiler* profiler,
+    std::vector<LongitudinalRayDiagnostics>* output_diagnostics = nullptr);
 
 std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     const AnalyticalModel& model, const ImageGeometry& image,
@@ -3905,7 +4024,9 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     std::size_t global_ray_offset = 0,
     const LongitudinalRayBudget* budget_policy = nullptr,
     LongitudinalRayDiagnostics* diagnostics = nullptr,
-    bool count_ray_geometry = true) {
+    bool count_ray_geometry = true,
+    const std::vector<double>* quadrature_weights = nullptr,
+    std::vector<LongitudinalRayDiagnostics>* batch_diagnostics = nullptr) {
   const std::size_t ray_count = ray_coordinates.size();
   std::vector<std::size_t> visible_ray_ids;
   if (top_level && profiler) {
@@ -3926,12 +4047,16 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
     if (global_normalization) {
       const double area = image.du * image.dv *
                           options.length_scale_cm * options.length_scale_cm;
-      if (!(area > 0.0) || !std::isfinite(area)) {
+      if (!quadrature_weights && (!(area > 0.0) || !std::isfinite(area))) {
         throw std::runtime_error("invalid image quadrature area");
       }
+      const std::vector<double> regular_weights =
+          quadrature_weights ? std::vector<double>{} :
+                               std::vector<double>(ray_count, area);
       normalized_rays = build_globally_normalized_rays(
           model, image, options, ray_coordinates, frequencies,
-          std::vector<double>(ray_count, area), profiler);
+          quadrature_weights ? *quadrature_weights : regular_weights, profiler,
+          batch_diagnostics);
     }
     std::vector<std::array<double, kAdaptiveSegmentFieldCount>>
         packed_segments;
@@ -4893,7 +5018,8 @@ std::vector<AdaptiveRaySamples> build_globally_normalized_rays(
     const Options& options,
     const std::vector<std::array<double, 2>>& ray_coordinates,
     const std::vector<double>& frequencies, const std::vector<double>& weights,
-    rff_profile::LongitudinalProfiler* profiler) {
+    rff_profile::LongitudinalProfiler* profiler,
+    std::vector<LongitudinalRayDiagnostics>* output_diagnostics) {
   const std::size_t ray_count = ray_coordinates.size();
   const std::size_t frequency_count = frequencies.size();
   if (weights.size() != ray_count || ray_count == 0) {
@@ -5256,6 +5382,7 @@ std::vector<AdaptiveRaySamples> build_globally_normalized_rays(
       report.absolute_ray_fraction = static_cast<double>(absolute_rays) / ray_count;
     }
   }
+  if (output_diagnostics) *output_diagnostics = std::move(diagnostics);
   return results;
 }
 
@@ -5263,11 +5390,18 @@ AdaptiveRaySamples build_analytical_ray_samples(
     const AnalyticalModel& model, const ImageGeometry& image,
     const Options& options,
     const std::vector<std::array<double, 2>>& ray_coordinates,
-    rff_profile::LongitudinalProfiler* profiler = nullptr) {
+    rff_profile::LongitudinalProfiler* profiler = nullptr,
+    const std::vector<double>* quadrature_weights = nullptr,
+    std::vector<LongitudinalRayDiagnostics>* batch_diagnostics = nullptr) {
+  if (batch_diagnostics) batch_diagnostics->clear();
+  if (quadrature_weights && quadrature_weights->size() != ray_coordinates.size()) {
+    throw std::invalid_argument("ray quadrature weight count mismatch");
+  }
   if (options.adaptive_longitudinal) {
     return build_adaptive_analytical_ray_samples(
         model, image, options, ray_coordinates,
-        adaptive_reference_frequencies(options), profiler);
+        adaptive_reference_frequencies(options), profiler, true, 0, nullptr,
+        nullptr, true, quadrature_weights, batch_diagnostics);
   }
   const std::size_t ray_count = ray_coordinates.size();
   if (ray_count >
@@ -5482,30 +5616,34 @@ Kokkos::View<double**> compute_image(const RaySampleView& samples,
   return image;
 }
 
-template <typename ImageGeometryType>
-Kokkos::View<double**> compute_adaptive_image(
-    const AdaptiveRaySamples& samples, const ImageGeometryType& view,
+template <typename OutputView>
+void compute_adaptive_rays_into(
+    const AdaptiveRaySamples& samples, const std::size_t ray_count,
     const double frequency, const double length_scale_cm,
     const double relative_intensity_threshold,
+    const OutputView& output, const std::size_t image_ny,
     StopLocationView stop_locations = {}) {
-  Kokkos::View<double**> image("adaptive_intensity_image", view.nx, view.ny);
+  if (samples.offsets.extent(0) != ray_count + 1) {
+    throw std::invalid_argument("ray offsets do not match ray count");
+  }
+  if (stop_locations.extent(0) != 0 &&
+      stop_locations.extent(0) != ray_count) {
+    throw std::invalid_argument("stop locations do not match ray count");
+  }
   const double prefactor =
       kFreeFreeCoefficient / (frequency * frequency * frequency);
-  const std::size_t image_ny = view.ny;
   const bool record_stop_locations =
-      stop_locations.extent(0) == view.nx * view.ny;
+      stop_locations.extent(0) == ray_count && ray_count > 0;
   const double no_stop_location = std::numeric_limits<double>::quiet_NaN();
 
   Kokkos::parallel_for(
       "adaptive_free_free_ray_transfer",
       Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>(
-          0, view.nx * view.ny),
+          0, ray_count),
       KOKKOS_LAMBDA(const std::size_t pixel) {
         if (record_stop_locations) {
           stop_locations(pixel) = no_stop_location;
         }
-        const std::size_t i = pixel / image_ny;
-        const std::size_t j = pixel % image_ny;
         const std::size_t begin = samples.offsets(pixel);
         const std::size_t end = samples.offsets(pixel + 1);
         double intensity = 0.0;
@@ -5552,9 +5690,40 @@ Kokkos::View<double**> compute_adaptive_image(
             break;
           }
         }
-        image(i, j) = intensity;
+        if constexpr (OutputView::rank == 1) {
+          output(pixel) = intensity;
+        } else {
+          output(pixel / image_ny, pixel % image_ny) = intensity;
+        }
       });
   Kokkos::fence();
+}
+
+[[maybe_unused]] Kokkos::View<double*> compute_adaptive_ray_intensities(
+    const AdaptiveRaySamples& samples, const double frequency,
+    const double length_scale_cm, const double relative_intensity_threshold,
+    StopLocationView stop_locations = {}) {
+  if (samples.offsets.extent(0) == 0) {
+    throw std::invalid_argument("ray offsets are missing");
+  }
+  const std::size_t ray_count = samples.offsets.extent(0) - 1;
+  Kokkos::View<double*> intensities("adaptive_ray_intensities", ray_count);
+  compute_adaptive_rays_into(samples, ray_count, frequency, length_scale_cm,
+                             relative_intensity_threshold, intensities, 0,
+                             stop_locations);
+  return intensities;
+}
+
+template <typename ImageGeometryType>
+Kokkos::View<double**> compute_adaptive_image(
+    const AdaptiveRaySamples& samples, const ImageGeometryType& view,
+    const double frequency, const double length_scale_cm,
+    const double relative_intensity_threshold,
+    StopLocationView stop_locations = {}) {
+  Kokkos::View<double**> image("adaptive_intensity_image", view.nx, view.ny);
+  compute_adaptive_rays_into(samples, view.nx * view.ny, frequency,
+                             length_scale_cm, relative_intensity_threshold,
+                             image, view.ny, stop_locations);
   return image;
 }
 
@@ -5755,11 +5924,21 @@ void write_spectrum(const std::string& path, const std::vector<double>& frequenc
   }
 }
 
+struct TransverseSpectrumMetadata {
+  std::size_t terminal_cells;
+  std::size_t effective_rays;
+  std::size_t unique_rays;
+  unsigned maximum_depth;
+  std::vector<double> reference_frequencies;
+  std::vector<std::size_t> reference_indices;
+};
+
 void write_analytical_spectrum(
     const std::string& path, const std::vector<double>& frequencies,
     const std::vector<double>& projected_intensity_areas,
     const ImageGeometry& image, const AnalyticalModel& model,
-    const Options& options) {
+    const Options& options,
+    const TransverseSpectrumMetadata* transverse = nullptr) {
   create_output_parent_directories(path);
   std::ofstream out(path);
   if (!out) {
@@ -5773,6 +5952,38 @@ void write_analytical_spectrum(
   out << "# analytical_input: " << model.filename << '\n';
   out << "# coordinates: " << model.coordinates << '\n';
   out << "# image_resolution: " << image.nx << ',' << image.ny << '\n';
+  if (transverse) {
+    out << "# transverse_integration: adaptive_quadtree\n"
+        << "# transverse_root_resolution: " << image.nx << ',' << image.ny << '\n'
+        << "# transverse_relative_tolerance: "
+        << options.transverse_relative_tolerance << '\n'
+        << "# transverse_absolute_tolerance: "
+        << options.transverse_absolute_tolerance << '\n'
+        << "# transverse_error_safety_factor: "
+        << options.transverse_error_safety_factor << '\n'
+        << "# transverse_minimum_depth: "
+        << options.transverse_minimum_depth << '\n'
+        << "# transverse_terminal_cells: " << transverse->terminal_cells << '\n'
+        << "# transverse_effective_rays: " << transverse->effective_rays << '\n'
+        << "# transverse_unique_rays: " << transverse->unique_rays << '\n'
+        << "# transverse_maximum_depth: " << transverse->maximum_depth << '\n'
+        << "# transverse_independent_verification: passed\n"
+        << "# transverse_shifted_verification: "
+        << (options.transverse_verify_shifted_sampling ? "passed" : "disabled")
+        << '\n'
+        << "# transverse_convergence: passed_at_reference_frequencies\n"
+        << "# transverse_reference_frequencies_hz: ";
+    for (std::size_t i = 0; i < transverse->reference_frequencies.size(); ++i) {
+      if (i) out << ',';
+      out << transverse->reference_frequencies[i];
+    }
+    out << "\n# transverse_reference_frequency_indices: ";
+    for (std::size_t i = 0; i < transverse->reference_indices.size(); ++i) {
+      if (i) out << ',';
+      out << transverse->reference_indices[i];
+    }
+    out << '\n';
+  }
   out << "# ray_samples: " << options.ray_samples << '\n';
   out << "# ray_segment_length_units: R0\n";
   out << "# image_bounds_r0: " << image.u_min << ',' << image.u_max << ','
@@ -5811,6 +6022,8 @@ void write_analytical_spectrum(
     throw std::runtime_error("failed while writing output spectrum: " + path);
   }
 }
+
+#include "transverse_solver.hpp"
 
 void run_analytical(const Options& options) {
   const AnalyticalModel model(options.input);
@@ -5878,6 +6091,10 @@ void run_analytical(const Options& options) {
       stream << std::setprecision(17) << profile_reference_frequencies[i];
       profiler_context->reference_frequencies += stream.str();
     }
+  }
+  if (options.adaptive_transverse) {
+    run_transverse_analytical(model, image, options, profiler_context);
+    return;
   }
   const AdaptiveRaySamples ray_samples = build_analytical_ray_samples(
       model, image, options, ray_coordinates,

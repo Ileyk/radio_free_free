@@ -222,7 +222,7 @@ OpenMP_omp_LIBRARY:UNINITIALIZED=/opt/homebrew/opt/libomp/lib/libomp.dylib
 //No help, variable specified on the command line.
 Python3_EXECUTABLE:UNINITIALIZED=/usr/bin/python3
 
-//Build focused C++ cache regression tests
+//Build C++ regression tests
 RFF_BUILD_TESTS:BOOL=OFF
 
 //Value Computed by CMake

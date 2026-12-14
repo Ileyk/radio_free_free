@@ -990,6 +990,7 @@ CMakeFiles/rff-transfer.dir/src/main.cpp.o: /Users/ielm/Work/Codes/radio_free_fr
   /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/print \
   /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/queue \
   /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/ratio \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/set \
   /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/span \
   /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/sstream \
   /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/stack \
@@ -1182,6 +1183,9 @@ CMakeFiles/rff-transfer.dir/src/main.cpp.o: /Users/ielm/Work/Codes/radio_free_fr
   /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/21/include/stddef.h \
   /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/21/include/stdint.h \
   /Users/ielm/Work/Codes/radio_free_free/cpp/src/longitudinal_profiler.hpp \
+  /Users/ielm/Work/Codes/radio_free_free/cpp/src/quadrature.hpp \
+  /Users/ielm/Work/Codes/radio_free_free/cpp/src/transverse_quadtree.hpp \
+  /Users/ielm/Work/Codes/radio_free_free/cpp/src/transverse_solver.hpp \
   /opt/homebrew/include/KokkosCore_Config_DeclareBackend.hpp \
   /opt/homebrew/include/KokkosCore_Config_FwdBackend.hpp \
   /opt/homebrew/include/KokkosCore_Config_SetupBackend.hpp \
@@ -1577,6 +1581,10 @@ CMakeFiles/rff-transfer.dir/src/main.cpp.o: /Users/ielm/Work/Codes/radio_free_fr
 
 /opt/homebrew/include/KokkosCore_Config_SetupBackend.hpp:
 
+/Users/ielm/Work/Codes/radio_free_free/cpp/src/transverse_solver.hpp:
+
+/Users/ielm/Work/Codes/radio_free_free/cpp/src/transverse_quadtree.hpp:
+
 /Users/ielm/Work/Codes/radio_free_free/cpp/src/longitudinal_profiler.hpp:
 
 /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/21/include/stddef.h:
@@ -1640,8 +1648,6 @@ CMakeFiles/rff-transfer.dir/src/main.cpp.o: /Users/ielm/Work/Codes/radio_free_fr
 /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/sys/_types/_u_short.h:
 
 /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/sys/_types/_u_int32_t.h:
-
-/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/sys/_types/_u_int16_t.h:
 
 /opt/homebrew/include/Kokkos_Swap.hpp:
 
@@ -1804,6 +1810,10 @@ CMakeFiles/rff-transfer.dir/src/main.cpp.o: /Users/ielm/Work/Codes/radio_free_fr
 /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/stack:
 
 /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/sstream:
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/sys/_types/_u_int16_t.h:
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/set:
 
 /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/ratio:
 
@@ -3262,6 +3272,8 @@ CMakeFiles/rff-transfer.dir/src/main.cpp.o: /Users/ielm/Work/Codes/radio_free_fr
 /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/sys/_types/_off_t.h:
 
 /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/_ctermid.h:
+
+/Users/ielm/Work/Codes/radio_free_free/cpp/src/quadrature.hpp:
 
 /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/c++/v1/__algorithm/ranges_min_element.h:
 
