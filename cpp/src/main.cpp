@@ -4489,11 +4489,16 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
       std::vector<CachedOperatorPartition> probe_caches(ray_count);
       std::vector<CachedOperatorPartition> verified_caches(ray_count);
       std::vector<std::vector<bool>> local_refinement(ray_count);
+      std::vector<std::vector<double>> local_requirements(ray_count);
       std::vector<bool> ray_needs_refinement(ray_count, false);
       for (std::size_t ray = 0; ray < ray_count; ++ray) {
         verified_segments[ray].reserve(rays[ray].segments.size());
         probe_segments[ray].reserve(rays[ray].segments.size() * 2);
         local_refinement[ray].assign(rays[ray].segments.size(), false);
+        if (budget_policy) {
+          local_requirements[ray].resize(
+              rays[ray].segments.size() * frequencies.size());
+        }
         probe_caches[ray].enabled = rays[ray].operator_cache.enabled;
         verified_caches[ray].enabled = rays[ray].operator_cache.enabled;
         probe_caches[ray].attach(&cache_trackers[ray]);
@@ -4503,7 +4508,10 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         verified_caches[ray].resize_append(
             rays[ray].segments.size() * 2, frequencies.size());
       }
-      std::vector<double> required_budget(frequencies.size(), 0.0);
+      std::vector<std::vector<double>> required_budget(
+          ray_count, std::vector<double>(frequencies.size(), 0.0));
+      std::vector<double> segment_required(
+          budget_policy ? frequencies.size() : 0, 0.0);
       for (const VerificationProbe& probe : probes) {
         if (profiler) {
           ++profiler->counters.reference_segments_inspected;
@@ -4536,6 +4544,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
             (rays[probe.ray].domain_max - rays[probe.ray].visible_min) *
             options.length_scale_cm;
         double fine_construction_length = 0.0;
+        std::fill(segment_required.begin(), segment_required.end(), 0.0);
         const bool passes = refinement_criteria_pass(
             segment.sample, left, right, segment.upper - segment.lower,
             ray_length_cm, options.length_scale_cm, frequencies,
@@ -4548,9 +4557,17 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
             &rays[probe.ray].operator_cache,
             &rays[probe.ray].segments,
             probe.segment, &fine_construction_length,
-            diagnostics ? &required_budget : nullptr);
+            budget_policy ? &segment_required : nullptr);
         for (std::size_t frequency_index = 0;
              frequency_index < frequencies.size(); ++frequency_index) {
+          if (budget_policy) {
+            local_requirements[probe.ray][probe.segment * frequencies.size() +
+                                          frequency_index] =
+                segment_required[frequency_index];
+            required_budget[probe.ray][frequency_index] = std::max(
+                required_budget[probe.ray][frequency_index],
+                segment_required[frequency_index]);
+          }
           probe_caches[probe.ray].set(
               probe_segments[probe.ray], probe_left_index, frequency_index,
               fine_construction_length, left_operations[frequency_index]);
@@ -4577,38 +4594,6 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
               profiler->ray(global_ray_offset + probe.ray)
                   .reference_segments_subdivided += 1;
             }
-          }
-          verified_segments[probe.ray].push_back(
-              {segment.lower,
-               segment.lower + (segment.upper - segment.lower) * 0.5,
-               left, segment.depth + 1});
-          verified_segments[probe.ray].push_back(
-              {segment.lower + (segment.upper - segment.lower) * 0.5,
-               segment.upper, right, segment.depth + 1});
-          const std::size_t verified_left_index =
-              verified_segments[probe.ray].size() - 2;
-          for (std::size_t frequency_index = 0;
-               frequency_index < frequencies.size(); ++frequency_index) {
-            verified_caches[probe.ray].set(
-                verified_segments[probe.ray], verified_left_index,
-                frequency_index,
-                fine_construction_length,
-                left_operations[frequency_index]);
-            verified_caches[probe.ray].set(
-                verified_segments[probe.ray], verified_left_index + 1,
-                frequency_index,
-                fine_construction_length,
-                right_operations[frequency_index]);
-          }
-        } else {
-          verified_segments[probe.ray].push_back(segment);
-          const std::size_t verified_index =
-              verified_segments[probe.ray].size() - 1;
-          for (std::size_t frequency_index = 0;
-               frequency_index < frequencies.size(); ++frequency_index) {
-            verified_caches[probe.ray].copy_entry(
-                rays[probe.ray].operator_cache, probe.segment,
-                verified_index, frequency_index);
           }
         }
       }
@@ -4657,8 +4642,32 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
             diagnostics->probe[frequency_index] = probe_intensity;
             diagnostics->reference_budget[frequency_index] = budget;
             diagnostics->reference_required[frequency_index] =
-                std::max(required_budget[frequency_index],
+                std::max(required_budget[ray][frequency_index],
                          std::abs(current_intensity - probe_intensity));
+          }
+          if (budget_policy) {
+            for (std::size_t segment = 0;
+                 segment < rays[ray].segments.size(); ++segment) {
+              if (!local_refinement[ray][segment] &&
+                  local_requirements[ray][segment * frequencies.size() +
+                                          frequency_index] > budget) {
+                if (rays[ray].segments[segment].depth >= kMaximumAdaptiveDepth) {
+                  throw std::runtime_error(
+                      "adaptive longitudinal refinement did not converge");
+                }
+                local_refinement[ray][segment] = true;
+                ray_needs_refinement[ray] = true;
+                if (profiler) {
+                  ++profiler->counters.tightened_reference_segments;
+                  ++profiler->counters.locally_failing_segments;
+                  ++profiler->counters.reference_segments_subdivided;
+                  if (profiler->detail) {
+                    ++profiler->ray(global_ray_offset + ray)
+                          .reference_segments_subdivided;
+                  }
+                }
+              }
+            }
           }
           if (std::abs(current_intensity - probe_intensity) > budget) {
             if (profiler) ++profiler->counters.global_intensity_comparison_failures;
@@ -4711,6 +4720,30 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           rays[ray].operator_cache =
               std::move(probe_caches[ray]);
         } else {
+          for (std::size_t segment = 0;
+               segment < rays[ray].segments.size(); ++segment) {
+            const std::size_t destination = verified_segments[ray].size();
+            if (local_refinement[ray][segment]) {
+              verified_segments[ray].push_back(probe_segments[ray][2 * segment]);
+              verified_segments[ray].push_back(probe_segments[ray][2 * segment + 1]);
+              for (std::size_t f = 0; f < frequencies.size(); ++f) {
+                verified_caches[ray].copy_entry(
+                    probe_caches[ray], 2 * segment, destination, f);
+                verified_caches[ray].copy_entry(
+                    probe_caches[ray], 2 * segment + 1, destination + 1, f);
+              }
+            } else {
+              verified_segments[ray].push_back(rays[ray].segments[segment]);
+              for (std::size_t f = 0; f < frequencies.size(); ++f) {
+                verified_caches[ray].copy_entry(
+                    rays[ray].operator_cache, segment, destination, f);
+              }
+            }
+          }
+          if (verified_segments[ray].size() > kMaximumAdaptiveSegmentsPerRay) {
+            throw std::runtime_error(
+                "adaptive longitudinal ray exceeds the segment limit");
+          }
           verified_caches[ray].truncate(verified_segments[ray].size());
           rays[ray].segments = std::move(verified_segments[ray]);
           rays[ray].operator_cache =
@@ -5070,6 +5103,14 @@ std::vector<AdaptiveRaySamples> build_globally_normalized_rays(
       if (mean[f] == 0.0 && probes[f].value() > 0.0L) passes = false;
     }
     if (passes) {
+      for (const auto& d : diagnostics) {
+        for (std::size_t f = 0; f < frequency_count; ++f) {
+          if (d.reference_required[f] > d.reference_budget[f]) {
+            throw std::runtime_error(
+                "accepted reference ray exceeds its allocated error budget");
+          }
+        }
+      }
       converged = true;
       break;
     }
@@ -5125,7 +5166,13 @@ std::vector<AdaptiveRaySamples> build_globally_normalized_rays(
       }
       if (reverify) {
         if (profiler) ++profiler->counters.posterior_rays_reverified;
+        const auto start = profiler ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
         run_ray(ray, false);
+        if (profiler) {
+          profiler->posterior_reprocessing_seconds_ns +=
+              rff_profile::LongitudinalProfiler::duration_ns(start);
+        }
       }
     }
   }

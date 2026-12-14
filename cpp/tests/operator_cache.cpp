@@ -203,6 +203,22 @@ void compare_partitions(const char* parameter_file, bool expect_fallback) {
     options.longitudinal_error_normalization = "pilot_image_mean";
     options.longitudinal_compression_budget_fraction = 0.0;
     const std::vector<std::array<double, 2>> weighted_rays{{0.0, 0.0}, {0.5, 0.0}};
+    options.longitudinal_absolute_budget_fraction = 0.0;
+    const std::vector<double> mean(frequencies.size(), 0.0);
+    const std::vector<double> caps(frequencies.size(),
+                                   std::numeric_limits<double>::infinity());
+    const LongitudinalRayBudget policy{options, mean, caps, caps, false};
+    LongitudinalRayDiagnostics diagnostics(frequencies.size());
+    build_adaptive_analytical_ray_samples(
+        model, image, options, {weighted_rays[0]}, frequencies, nullptr,
+        false, 0, &policy, &diagnostics);
+    for (std::size_t f = 0; f < frequencies.size(); ++f) {
+      require(diagnostics.reference[f] > 0.0,
+              "reference budget fixture must emit");
+      require(diagnostics.reference_required[f] <= diagnostics.reference_budget[f],
+              "reference local requirement exceeds accepted budget");
+    }
+    options.longitudinal_absolute_budget_fraction = 0.1;
     rff_profile::LongitudinalProfiler combined, first, second;
     build_globally_normalized_rays(model, image, options, weighted_rays,
                                    frequencies, {1.0, 3.0}, &combined);

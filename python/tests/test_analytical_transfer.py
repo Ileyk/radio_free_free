@@ -362,6 +362,10 @@ class AnalyticalTransferTests(unittest.TestCase):
                                if r[0] == "spectral_diagnostic"}
                 purposes = {(r[0], r[1]): int(r[3]) for r in rows
                             if r[0].startswith("operator_purpose_")}
+                posterior_ns = int(next(
+                    r[3] for r in rows
+                    if r[:3] == ["inclusive_stage", "posterior_reprocessing", "all"]))
+                self.assertGreater(posterior_ns, 0)
                 self.assertEqual(counters["operator_requests"],
                                  counters["operator_constructions"] +
                                  counters["operator_cache_hits"])
@@ -421,6 +425,12 @@ class AnalyticalTransferTests(unittest.TestCase):
             reference, _ = self.run_transfer(
                 model, directory / "reference.csv", 2, 8192, common,
                 ray_bounds=(-0.73, 1.19))
+            finer_reference, _ = self.run_transfer(
+                model, directory / "finer-reference.csv", 2, 16384, common,
+                ray_bounds=(-0.73, 1.19))
+            self.assertLess(float(np.max(np.abs(reference / finer_reference - 1))),
+                            1e-7)
+            reference = finer_reference
             for tolerance in (1e-3, 1e-4, 1e-5):
                 for fraction in (0, 0.01, 0.1, 0.5, 1):
                     with self.subTest(tolerance=tolerance, fraction=fraction):
@@ -434,6 +444,109 @@ class AnalyticalTransferTests(unittest.TestCase):
                         self.assertLess(
                             float(np.max(np.abs(values / reference - 1))),
                             tolerance)
+
+    def test_reference_local_budget_uses_conservative_probe_intensity(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            model.write_text(
+                model.read_text()
+                .replace("return np.ones_like(x1)",
+                         "return 1+0.49508917984277984*"
+                         "np.sin(11.02973028644525*x3-1.6201478206069957)")
+                .replace("return 1.0\ndef electron",
+                         "return 1+0.8*np.cos(5.183973234629267*x3"
+                         "-1.6201478206069957)\ndef electron"))
+            outputs = []
+            for name, cache_option in (
+                ("cached", ()),
+                ("uncached", ("--disable-longitudinal-operator-cache",)),
+            ):
+                report = directory / f"{name}-profile.csv"
+                values, _ = self.run_transfer(
+                    model, directory / f"{name}.csv", 1, 2,
+                    ("--n0", "1e8", "--adaptive-longitudinal",
+                     "--longitudinal-error-normalization", "pilot_image_mean",
+                     "--longitudinal-absolute-budget-fraction", "0",
+                     "--integration-tolerance", "0.07",
+                     "--longitudinal-profile", str(report), *cache_option),
+                    ray_bounds=(-0.73, 1.19))
+                with report.open(newline="") as stream:
+                    counters = {r[1]: int(r[3]) for r in csv.reader(stream)
+                                if r[0] == "counter"}
+                self.assertGreater(counters["tightened_reference_segments"], 0)
+                self.assertEqual(counters["global_normalization_passes"], 1)
+                outputs.append(values)
+            np.testing.assert_array_equal(*outputs)
+
+    def test_bright_core_faint_envelope_spectral_budget(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            template = self.write_model(directory).read_text()
+
+            def model_for(amplitude):
+                path = directory / f"envelope-{amplitude}.py"
+                path.write_text(
+                    template.replace(
+                        "return np.ones_like(x1)",
+                        "return np.where(x1*x1+x2*x2<0.04,1.0,"
+                        f"{amplitude})*(1+0.7*np.sin(8*x3))")
+                    .replace("return 1.0\ndef electron",
+                             "return 1.1+0.55*np.sin(5*x3+0.3)\ndef electron"))
+                return path
+
+            common = ("--n0", "1e5", "--frequency-count", "9",
+                      "--relative-intensity-threshold", "1e-12")
+            bounds = (-0.73, 1.19)
+            core, _ = self.run_transfer(model_for(0), directory / "core.csv",
+                                        8, 16384, common, ray_bounds=bounds)
+            for amplitude in (0.2, 0.005):
+                model = model_for(amplitude)
+                reference, _ = self.run_transfer(
+                    model, directory / "reference.csv", 8, 8192, common,
+                    ray_bounds=bounds)
+                finer, _ = self.run_transfer(
+                    model, directory / "finer.csv", 8, 16384, common,
+                    ray_bounds=bounds)
+                self.assertLess(float(np.max(np.abs(reference / finer - 1))), 1e-7)
+                envelope_fraction = (finer - core) / finer
+                envelope_to_core_ray = ((finer - core) / 60) / (core / 4)
+                self.assertLess(float(np.max(envelope_to_core_ray)), 0.05)
+                if amplitude == 0.2:
+                    self.assertGreater(float(np.min(envelope_fraction)), 0.3)
+                else:
+                    self.assertLess(float(np.max(envelope_fraction)), 0.001)
+                envelope_segments = {}
+                for mode, fraction in (("legacy_slab", None),
+                                       ("pilot_image_mean", 0),
+                                       ("pilot_image_mean", 0.1),
+                                       ("pilot_image_mean", 0.5),
+                                       ("pilot_image_mean", 1)):
+                    with self.subTest(amplitude=amplitude, mode=mode,
+                                      fraction=fraction):
+                        report = directory / "profile.csv"
+                        options = (*common, "--adaptive-longitudinal",
+                                   "--longitudinal-error-normalization", mode,
+                                   "--integration-tolerance", "0.001",
+                                   "--longitudinal-profile", str(report),
+                                   "--longitudinal-profile-detail")
+                        if fraction is not None:
+                            options += ("--longitudinal-absolute-budget-fraction",
+                                        str(fraction))
+                        values, _ = self.run_transfer(
+                            model, directory / "adaptive.csv", 8, 8, options,
+                            ray_bounds=bounds)
+                        self.assertLess(float(np.max(np.abs(values / finer - 1))),
+                                        0.001)
+                        with report.open(newline="") as stream:
+                            rows = list(csv.reader(stream))
+                        rays = {int(r[1]): int(r[3]) for r in rows
+                                if r[0] == "ray" and r[2] == "segments"}
+                        if fraction is not None:
+                            envelope_segments[fraction] = rays[0]
+                if amplitude == 0.005:
+                    self.assertLess(envelope_segments[1],
+                                    envelope_segments[0] / 5)
 
     def test_posterior_correction_only_reprocesses_affected_rays(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

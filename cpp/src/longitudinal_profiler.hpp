@@ -133,6 +133,7 @@ struct LongitudinalCounters {
   std::uint64_t reference_segments_inspected = 0;
   std::uint64_t local_verification_evaluations = 0;
   std::uint64_t locally_failing_segments = 0;
+  std::uint64_t tightened_reference_segments = 0;
   std::uint64_t global_intensity_comparisons = 0;
   std::uint64_t global_intensity_comparison_failures = 0;
   std::uint64_t rays_requiring_local_refinement = 0;
@@ -240,6 +241,7 @@ class LongitudinalProfiler {
   std::vector<RayProfile> rays;
   std::vector<SpectralErrorDiagnostic> spectral_errors;
   std::uint64_t total_seconds_ns = 0;
+  std::uint64_t posterior_reprocessing_seconds_ns = 0;
   std::uint64_t other_seconds_ns = 0;
   std::size_t current_ray = 0;
   std::string image_resolution;
@@ -411,6 +413,7 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
   RFF_PROFILE_COUNTER(reference_segments_inspected);
   RFF_PROFILE_COUNTER(local_verification_evaluations);
   RFF_PROFILE_COUNTER(locally_failing_segments);
+  RFF_PROFILE_COUNTER(tightened_reference_segments);
   RFF_PROFILE_COUNTER(global_intensity_comparisons);
   RFF_PROFILE_COUNTER(global_intensity_comparison_failures);
   RFF_PROFILE_COUNTER(rays_requiring_local_refinement);
@@ -524,6 +527,8 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
     out << "inclusive_stage," << stage_name(static_cast<Stage>(i)) << ",all,"
         << stages[i].inclusive_seconds_ns << '\n';
   }
+  out << "inclusive_stage,posterior_reprocessing,all,"
+      << posterior_reprocessing_seconds_ns << '\n';
   std::uint64_t stage_sum = 0;
   for (const StageStats& stage : stages) {
     stage_sum += stage.inclusive_seconds_ns;

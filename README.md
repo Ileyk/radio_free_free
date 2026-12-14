@@ -140,6 +140,10 @@ temporary candidate buffers and allocator overhead. These are per-ray peaks,
 not total process memory. To compare with uncached calculations, use
 `--disable-longitudinal-operator-cache` or
 `[integration] disable_longitudinal_operator_cache = true`.
+`tightened_reference_segments` counts segments additionally refined because
+the probe-based reference budget is stricter than the current-ray budget.
+`posterior_reprocessing` is an inclusive timer overlapping the ordinary
+refinement, verification, compression, and packing stage timers.
 
 The file defines a `coordinates` string (`"cartesian"`, `"cylindrical"`, or
 `"spherical"`) and vectorized
