@@ -151,6 +151,8 @@ struct LongitudinalCounters {
   std::uint64_t operator_cache_hits = 0;
   std::uint64_t operator_cache_length_misses = 0;
   std::uint64_t peak_operator_cache_entries = 0;
+  std::uint64_t peak_combined_operator_cache_entries = 0;
+  std::uint64_t peak_combined_operator_cache_bytes = 0;
   std::uint64_t nontrivial_operator_constructions = 0;
   std::uint64_t identity_operator_constructions = 0;
 
@@ -409,6 +411,8 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
   RFF_PROFILE_COUNTER(operator_cache_hits);
   RFF_PROFILE_COUNTER(operator_cache_length_misses);
   RFF_PROFILE_COUNTER(peak_operator_cache_entries);
+  RFF_PROFILE_COUNTER(peak_combined_operator_cache_entries);
+  RFF_PROFILE_COUNTER(peak_combined_operator_cache_bytes);
   RFF_PROFILE_COUNTER(nontrivial_operator_constructions);
   RFF_PROFILE_COUNTER(identity_operator_constructions);
   RFF_PROFILE_COUNTER(individual_segment_view_allocations);

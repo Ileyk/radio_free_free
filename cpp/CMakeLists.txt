@@ -23,3 +23,16 @@ target_link_libraries(rff-transfer PRIVATE Kokkos::kokkos Python3::Python)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
   target_compile_options(rff-transfer PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+option(RFF_BUILD_TESTS "Build focused C++ cache regression tests" OFF)
+if(RFF_BUILD_TESTS)
+  enable_testing()
+  add_executable(rff-cache-tests tests/operator_cache.cpp)
+  target_compile_features(rff-cache-tests PRIVATE cxx_std_17)
+  target_link_libraries(rff-cache-tests PRIVATE Kokkos::kokkos Python3::Python)
+  add_test(NAME operator-cache COMMAND rff-cache-tests)
+  add_test(NAME operator-cache-partitions COMMAND rff-cache-tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/cache-model.ini" --expect-fallback)
+  set_tests_properties(operator-cache-partitions PROPERTIES
+    ENVIRONMENT "OMP_NUM_THREADS=1")
+endif()

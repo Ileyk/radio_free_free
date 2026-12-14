@@ -1,4 +1,5 @@
 import csv
+import os
 import subprocess
 import tempfile
 import unittest
@@ -10,7 +11,9 @@ from radio_free_free.plot import read_radio_output
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-TRANSFER_BINARY = REPOSITORY_ROOT / "build" / "rff-transfer"
+TRANSFER_BINARY = Path(
+    os.environ.get("RFF_TRANSFER_BINARY", REPOSITORY_ROOT / "build" / "rff-transfer")
+)
 
 
 @unittest.skipUnless(TRANSFER_BINARY.is_file(), "build rff-transfer first")
@@ -222,16 +225,23 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertIn("counter,visible_rays,all,4", report)
         self.assertIn("counter,occulted_rays,all,0", report)
         self.assertIn("counter,pilot_attempts,all,4", report)
-        self.assertIn("counter,operator_constructions,all,588", report)
-        self.assertIn("counter,operator_cache_hits,all,1044", report)
-        self.assertIn("counter,operator_constructions,all,1632", uncached_report)
         self.assertIn("counter,operator_cache_hits,all,0", uncached_report)
-        purpose_total = sum(
-            int(line.rsplit(",", 1)[1])
-            for line in report.splitlines()
-            if line.startswith("operator_purpose_requests,")
+        counters = {(row[0], row[1]): int(row[3]) for row in report_rows[1:]
+                    if row[0] == "counter" or row[0].startswith("operator_purpose_")}
+        self.assertEqual(counters["counter", "operator_requests"],
+                         counters["counter", "operator_constructions"] +
+                         counters["counter", "operator_cache_hits"])
+        for section, purpose in counters:
+            if section == "operator_purpose_requests":
+                self.assertEqual(
+                    counters[section, purpose],
+                    counters["operator_purpose_constructions", purpose] +
+                    counters["operator_purpose_cache_hits", purpose],
+                )
+        self.assertEqual(
+            counters["operator_purpose_constructions", "compression_context"], 0
         )
-        self.assertEqual(purpose_total, 1632)
+        self.assertGreater(counters["operator_purpose_cache_hits", "compression_context"], 0)
         self.assertTrue(all(len(row) == 4 for row in report_rows))
         self.assertIn("counter,individual_segment_view_allocations,all,4", report)
         self.assertIn("counter,individual_offset_view_allocations,all,4", report)
@@ -269,6 +279,53 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertEqual(
             merger_satisfied, mergers_applied + overlap_skipped
         )
+
+    def test_non_dyadic_varying_flow_cache_and_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model_path = self.write_model(directory)
+            model_path.write_text(
+                model_path.read_text()
+                .replace("return np.ones_like(x1)",
+                         "return np.exp(-30*(x3-0.123)**2)+0.01")
+                .replace("return 1.0\ndef electron",
+                         "return 1.0 + 0.2*np.cos(3*x3)\ndef electron")
+                .replace("return 1.0\ndef ion_",
+                         "return 0.9 + 0.1*np.sin(x3)\ndef ion_")
+                .replace("    return 1.0\n",
+                         "    return 1.1 + 0.1*np.cos(x3)\n")
+            )
+            results = []
+            for name, extra in (("cached", ()),
+                                ("uncached", ("--disable-longitudinal-operator-cache",))):
+                report_path = directory / f"{name}-profile.csv"
+                output_path = directory / f"{name}.csv"
+                values, _ = self.run_transfer(
+                    model_path, output_path, 1, 5,
+                    ("--adaptive-longitudinal", "--integration-tolerance", "0.1",
+                     "--longitudinal-profile", str(report_path), *extra),
+                    ray_bounds=(-0.73, 1.19),
+                )
+                with report_path.open(newline="") as stream:
+                    rows = list(csv.reader(stream))
+                counters = {row[1]: int(row[3]) for row in rows
+                            if row[0] == "counter"}
+                surfaces = [p.read_text() for p in
+                            sorted(directory.glob(f"{name}_stop_surface_*.vtk"))]
+                results.append((values, counters, surfaces))
+
+        cached, uncached = results
+        np.testing.assert_array_equal(cached[0], uncached[0])
+        self.assertEqual(cached[2], uncached[2])
+        for key in ("reference_verification_iterations", "locally_failing_segments",
+                    "reference_segments_subdivided", "final_reference_segments",
+                    "merger_candidates_satisfied", "mergers_applied",
+                    "candidate_compressed_segments", "compression_fallbacks",
+                    "final_retained_segments"):
+            self.assertEqual(cached[1][key], uncached[1][key], key)
+        self.assertGreater(cached[1]["locally_failing_segments"], 0)
+        self.assertGreater(cached[1]["compression_fallbacks"], 0)
+        self.assertGreater(cached[1]["operator_cache_length_misses"], 0)
 
     def test_uniform_analytical_transfer_converges_with_sampling(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

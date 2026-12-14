@@ -132,6 +132,14 @@ Adaptive longitudinal profiling is enabled with
 `adaptive_longitudinal = true`. Use `--longitudinal-profile-detail` or
 `longitudinal_profile_detail = true` for per-ray diagnostics and fine-grained
 timers. Relative report paths are resolved beside the INI file.
+`peak_operator_cache_entries` is the maximum number of valid entries in one
+operator table; `peak_combined_operator_cache_entries` is the maximum across
+simultaneously live tables for one ray. `peak_combined_operator_cache_bytes`
+measures their allocated vector capacity, including metadata, but excludes
+temporary candidate buffers and allocator overhead. These are per-ray peaks,
+not total process memory. To compare with uncached calculations, use
+`--disable-longitudinal-operator-cache` or
+`[integration] disable_longitudinal_operator_cache = true`.
 
 The file defines a `coordinates` string (`"cartesian"`, `"cylindrical"`, or
 `"spherical"`) and vectorized
