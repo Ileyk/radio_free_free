@@ -53,6 +53,37 @@ void test_absolute_local_errors() {
   require(!selected.empty(), "zero-budget positive error was not selected");
 }
 
+void test_failed_partial_refinement_preserves_totals() {
+  Quadtree tree(2, 1, -1, 1, -1, 1, 1, 2, 8, 25, 16, 1,
+                [](const std::vector<RayRequest>& rays) {
+    std::vector<std::vector<double>> values;
+    for (const auto& ray : rays) {
+      values.push_back({2 + ray.u * ray.u, 1 + ray.v * ray.v});
+    }
+    return values;
+  });
+  const auto before = tree.totals(0.01, 0);
+  bool failed = false;
+  try {
+    tree.refine({0});
+  } catch (const ConvergenceFailure&) {
+    failed = true;
+  }
+  require(failed, "partial refinement did not exceed maximum ray count");
+  const auto after = tree.totals(0.01, 0);
+  require(tree.leaves().size() == 2 && tree.refinement_batches() == 0,
+          "failed refinement changed the partition");
+  for (std::size_t f = 0; f < before.spectrum.size(); ++f) {
+    require(std::isfinite(after.spectrum[f]) && std::isfinite(after.error[f]) &&
+                std::isfinite(after.budget[f]) &&
+                before.spectrum[f] == after.spectrum[f] &&
+                before.error[f] == after.error[f] &&
+                before.budget[f] == after.budget[f],
+            "failed partial refinement changed quadrature totals");
+  }
+  require(before.converged == after.converged, "convergence status changed");
+}
+
 void test_gaussians_and_limits() {
   Quadtree tree(2, 3, -1, 1, -1.5, 1.5, 1, 2, 12, 200000, 32, 1,
                 [](const std::vector<RayRequest>& rays) {
@@ -186,6 +217,7 @@ void test_symmetric_alternative() {
 int main() {
   test_constant_and_reuse();
   test_absolute_local_errors();
+  test_failed_partial_refinement_preserves_totals();
   test_gaussians_and_limits();
   test_symmetric_alternative();
 }

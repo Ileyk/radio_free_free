@@ -235,13 +235,13 @@ class Quadtree {
         const auto descendants = children(leaves_[i]);
         next.insert(next.end(), descendants.begin(), descendants.end());
       } else {
-        next.push_back(std::move(leaves_[i]));
+        next.push_back(leaves_[i]);
       }
     }
     sample_cells(next);
-    leaves_ = std::move(next);
+    reassess(next);
+    leaves_.swap(next);
     ++refinement_batches_;
-    reassess();
   }
 
   std::vector<std::size_t> select(
@@ -362,7 +362,11 @@ class Quadtree {
   }
 
   void reassess() {
-    for (Cell& cell : leaves_) {
+    reassess(leaves_);
+  }
+
+  void reassess(std::vector<Cell>& cells) {
+    for (Cell& cell : cells) {
       cell.coarse.resize(frequency_count_);
       cell.fine.resize(frequency_count_);
       cell.error.resize(frequency_count_);

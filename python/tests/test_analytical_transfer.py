@@ -255,6 +255,34 @@ class AnalyticalTransferTests(unittest.TestCase):
                          adaptive["compression_discrepancy", frequency])
                 self.assertLessEqual(error, 0.01 * probe * (1 + 1e-14))
 
+    def test_transverse_partial_refinement_ray_limit_diagnostics(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            model.write_text(model.read_text().replace(
+                "return np.ones_like(x1)", "return 1 + 0.5*x1*x1"))
+            output = directory / "limited.csv"
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                self.run_transfer(
+                    model, output, 2, 4,
+                    ("--adaptive-transverse", "--transverse-relative-tolerance",
+                     "0.001", "--transverse-refinement-batch-size", "1",
+                     "--transverse-maximum-rays", "20"))
+            self.assertIn("maximum ray count", failure.exception.stderr)
+            self.assertFalse(output.exists())
+            with (directory / "limited_transverse_diagnostics.csv").open(
+                    newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 3)
+            for row in rows:
+                self.assertEqual(row["converged"], "false")
+                self.assertIn("maximum ray count", row["reason"])
+                self.assertEqual(row["maximum_depth"], "1")
+                for field in ("integrated_spectrum", "estimated_absolute_error",
+                              "budget"):
+                    self.assertTrue(np.isfinite(float(row[field])))
+                    self.assertGreater(float(row[field]), 0)
+
     def test_transverse_tight_tolerances_against_converged_spectrum(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory)
