@@ -295,16 +295,35 @@ struct SegmentOperator {
   double source_contribution = 0.0;
 };
 
+SegmentOperator segment_operator(
+    const FlowSample& sample,
+    const double frequency,
+    const double length_cm,
+    rff_profile::LongitudinalProfiler* profiler = nullptr,
+    rff_profile::OperatorPurpose purpose =
+        rff_profile::OperatorPurpose::InitialPilot,
+    const bool count_request = true);
+
 struct CachedOperatorPartition {
   std::size_t frequency_count = 0;
   std::vector<SegmentOperator> values;
   std::vector<double> physical_lengths;
   std::vector<FlowSample> samples;
   std::vector<std::uint8_t> valid;
+  std::uint64_t valid_entry_count = 0;
   bool enabled = true;
 
-  void resize(const std::size_t segment_count,
-              const std::size_t frequencies) {
+  void clear(const std::size_t frequencies = 0) {
+    frequency_count = frequencies;
+    values.clear();
+    physical_lengths.clear();
+    samples.clear();
+    valid.clear();
+    valid_entry_count = 0;
+  }
+
+  void resize_replace(const std::size_t segment_count,
+                      const std::size_t frequencies) {
     if (!enabled) return;
     if (segment_count >
         std::numeric_limits<std::size_t>::max() / frequencies) {
@@ -313,11 +332,45 @@ struct CachedOperatorPartition {
     }
     frequency_count = frequencies;
     const std::size_t entries = segment_count * frequency_count;
-    if (values.size() != entries) {
-      values.resize(entries);
-      physical_lengths.resize(entries);
-      samples.resize(entries);
-      valid.assign(entries, 0);
+    values.resize(entries);
+    physical_lengths.resize(entries);
+    samples.resize(entries);
+    valid.assign(entries, 0);
+    valid_entry_count = 0;
+  }
+
+  void resize_append(const std::size_t segment_count,
+                     const std::size_t frequencies) {
+    if (!enabled) return;
+    if (frequencies == 0 ||
+        segment_count >
+            std::numeric_limits<std::size_t>::max() / frequencies) {
+      throw std::runtime_error(
+          "operator cache segment-frequency entries overflow");
+    }
+    if (frequency_count != frequencies) {
+      resize_replace(segment_count, frequencies);
+      return;
+    }
+    const std::size_t old_entries = values.size();
+    const std::size_t old_segments =
+        frequency_count == 0 ? 0 : old_entries / frequency_count;
+    if (segment_count < old_segments) {
+      resize_replace(segment_count, frequencies);
+      return;
+    }
+    const std::size_t entries = segment_count * frequency_count;
+    values.resize(entries);
+    physical_lengths.resize(entries);
+    samples.resize(entries);
+    if (valid.size() > entries) {
+      valid.resize(entries);
+      valid_entry_count = 0;
+      for (const std::uint8_t value : valid) {
+        valid_entry_count += value != 0;
+      }
+    } else {
+      valid.resize(entries, 0);
     }
   }
 
@@ -331,10 +384,72 @@ struct CachedOperatorPartition {
         segment_index * frequency_count + frequency_index;
     if (entry >= values.size()) return;
     if (segment_index >= segments.size()) return;
+    if (valid[entry] == 0) {
+      valid[entry] = 1;
+      ++valid_entry_count;
+    }
     values[entry] = operation;
     physical_lengths[entry] = length_cm;
     samples[entry] = segments[segment_index].sample;
-    valid[entry] = 1;
+  }
+
+  void copy_entry(const CachedOperatorPartition& source,
+                  const std::size_t source_segment,
+                  const std::size_t destination_segment,
+                  const std::size_t frequency) {
+    if (!enabled) return;
+    const std::size_t source_entry =
+        source_segment * source.frequency_count + frequency;
+    const std::size_t destination_entry =
+        destination_segment * frequency_count + frequency;
+    if (source_entry >= source.values.size() ||
+        destination_entry >= values.size()) return;
+    if (source.valid[source_entry] == 0) return;
+    values[destination_entry] = source.values[source_entry];
+    physical_lengths[destination_entry] =
+        source.physical_lengths[source_entry];
+    samples[destination_entry] = source.samples[source_entry];
+    if (valid[destination_entry] == 0) {
+      valid[destination_entry] = 1;
+      ++valid_entry_count;
+    }
+  }
+
+  void reorder(const std::vector<AdaptiveSegment>& old_segments,
+               const std::vector<AdaptiveSegment>& new_segments) {
+    if (!enabled) return;
+    const std::size_t old_entry_count = values.size();
+    CachedOperatorPartition copy = *this;
+    resize_replace(new_segments.size(), frequency_count);
+    for (std::size_t new_index = 0;
+         new_index < new_segments.size(); ++new_index) {
+      std::size_t old_index = old_segments.size();
+      for (std::size_t i = 0; i < old_segments.size(); ++i) {
+        if (old_segments[i].lower == new_segments[new_index].lower &&
+            old_segments[i].upper == new_segments[new_index].upper &&
+            exact_sample(old_segments[i].sample,
+                         new_segments[new_index].sample)) {
+          old_index = i;
+          break;
+        }
+      }
+      if (old_index == old_segments.size()) continue;
+      for (std::size_t frequency = 0; frequency < frequency_count;
+           ++frequency) {
+        const std::size_t old_entry =
+            old_index * frequency_count + frequency;
+        const std::size_t new_entry =
+            new_index * frequency_count + frequency;
+        if (old_entry >= old_entry_count) continue;
+        if (copy.valid[old_entry] == 0) continue;
+        values[new_entry] = copy.values[old_entry];
+        physical_lengths[new_entry] =
+            copy.physical_lengths[old_entry];
+        samples[new_entry] = copy.samples[old_entry];
+        valid[new_entry] = 1;
+        ++valid_entry_count;
+      }
+    }
   }
 
   bool exact_sample(const FlowSample& left,
@@ -353,6 +468,58 @@ struct CachedOperatorPartition {
                       const double requested_length_cm,
                       rff_profile::OperatorPurpose purpose,
                       rff_profile::LongitudinalProfiler* profiler);
+
+  SegmentOperator get_sample(const FlowSample& sample,
+                             const std::size_t frequency_index,
+                             const double frequency,
+                             const double requested_length_cm,
+                             rff_profile::OperatorPurpose purpose,
+                             rff_profile::LongitudinalProfiler* profiler) {
+    if (!enabled) {
+      return segment_operator(sample, frequency, requested_length_cm,
+                              profiler, purpose, true);
+    }
+    if (frequency_count == 0 || frequency_index >= frequency_count) {
+      return segment_operator(sample, frequency, requested_length_cm,
+                              profiler, purpose, true);
+    }
+    const std::size_t entry = frequency_index;
+    if (profiler) {
+      ++profiler->counters.operator_requests;
+      ++profiler->counters.operator_purpose_requests[
+          static_cast<std::size_t>(purpose)];
+    }
+    if (valid[entry] &&
+        exact_sample(samples[entry], sample) &&
+        physical_lengths[entry] == requested_length_cm) {
+      if (profiler) {
+        ++profiler->counters.operator_cache_hits;
+        ++profiler->counters.operator_purpose_cache_hits[
+            static_cast<std::size_t>(purpose)];
+      }
+      return values[entry];
+    }
+    if (valid[entry] && physical_lengths[entry] != requested_length_cm &&
+        profiler) {
+      ++profiler->counters.operator_cache_length_misses;
+    }
+    const SegmentOperator constructed =
+        segment_operator(sample, frequency, requested_length_cm,
+                         profiler, purpose, false);
+    values[entry] = constructed;
+    physical_lengths[entry] = requested_length_cm;
+    samples[entry] = sample;
+    if (valid[entry] == 0) {
+      valid[entry] = 1;
+      ++valid_entry_count;
+    }
+    if (profiler &&
+        valid_entry_count >
+            profiler->counters.peak_operator_cache_entries) {
+      profiler->counters.peak_operator_cache_entries = valid_entry_count;
+    }
+    return constructed;
+  }
 };
 
 struct AdaptiveContext {
@@ -1974,11 +2141,9 @@ bool clip_to_nearest_opaque_boundary(const double clipped_min,
 SegmentOperator segment_operator(const FlowSample& sample,
                                  const double frequency,
                                  const double length_cm,
-                                 rff_profile::LongitudinalProfiler* profiler =
-                                     nullptr,
-                                 rff_profile::OperatorPurpose purpose =
-                                     rff_profile::OperatorPurpose::InitialPilot,
-                                  const bool count_request = true) {
+                                 rff_profile::LongitudinalProfiler* profiler,
+                                 rff_profile::OperatorPurpose purpose,
+                                  const bool count_request) {
   rff_profile::ScopedCategoryTimer operator_timer(profiler, 9);
   if (profiler) {
     if (count_request) {
@@ -2059,6 +2224,7 @@ SegmentOperator CachedOperatorPartition::get(
   }
   if (valid[entry] && !exact_sample(samples[entry], sample)) {
     valid[entry] = 0;
+    --valid_entry_count;
   }
   if (valid[entry] && physical_lengths[entry] != requested_length_cm &&
       profiler) {
@@ -2070,14 +2236,14 @@ SegmentOperator CachedOperatorPartition::get(
   values[entry] = constructed;
   physical_lengths[entry] = requested_length_cm;
   samples[entry] = sample;
-  valid[entry] = 1;
+  if (valid[entry] == 0) {
+    valid[entry] = 1;
+    ++valid_entry_count;
+  }
   if (profiler) {
-    std::uint64_t valid_count = 0;
-    for (const std::uint8_t value : valid) {
-      valid_count += value != 0;
-    }
-    if (valid_count > profiler->counters.peak_operator_cache_entries) {
-      profiler->counters.peak_operator_cache_entries = valid_count;
+    if (valid_entry_count >
+        profiler->counters.peak_operator_cache_entries) {
+      profiler->counters.peak_operator_cache_entries = valid_entry_count;
     }
   }
   return constructed;
@@ -2146,8 +2312,7 @@ std::vector<std::vector<AdaptiveContext>> build_segment_pilot_contexts(
         rff_profile::OperatorPurpose::ReferenceContext,
     CachedOperatorPartition* cache = nullptr) {
   if (cache) {
-    cache->enabled = cache->enabled;
-    cache->resize(segments.size(), frequencies.size());
+      cache->resize_append(segments.size(), frequencies.size());
   }
   std::vector<std::vector<AdaptiveContext>> contexts(
       segments.size(), std::vector<AdaptiveContext>(frequencies.size()));
@@ -2696,12 +2861,14 @@ bool merged_operator_matches(const std::vector<AdaptiveSegment>& reference,
                               CachedOperatorPartition* existing_cache =
                                  nullptr,
                               CachedOperatorPartition* candidate_cache =
+                                 nullptr,
+                              std::vector<SegmentOperator>* candidate_operations =
                                  nullptr) {
   const double interval_fraction =
       (reference[end - 1].upper - reference[begin].lower) *
       length_scale_cm / total_ray_length_cm;
   if (candidate_cache) {
-    candidate_cache->resize(1, frequencies.size());
+    candidate_cache->resize_replace(1, frequencies.size());
   }
   for (std::size_t frequency_index = 0;
        frequency_index < frequencies.size(); ++frequency_index) {
@@ -2731,12 +2898,10 @@ bool merged_operator_matches(const std::vector<AdaptiveSegment>& reference,
           operation.source_contribution;
       reference_transmission *= operation.transmission;
     }
-    std::vector<AdaptiveSegment> candidate_segments{{candidate}};
     const SegmentOperator candidate_operation =
         candidate_cache
-            ? candidate_cache->get(
-                  candidate_segments, 0, frequency_index, frequency_index,
-                  frequency,
+            ? candidate_cache->get_sample(
+                  candidate.sample, frequency_index, frequency,
                   (candidate.upper - candidate.lower) * length_scale_cm,
                   rff_profile::OperatorPurpose::CompressionCandidate,
                   profiler)
@@ -2745,6 +2910,10 @@ bool merged_operator_matches(const std::vector<AdaptiveSegment>& reference,
                   (candidate.upper - candidate.lower) * length_scale_cm,
                   profiler,
                   rff_profile::OperatorPurpose::CompressionCandidate);
+    if (candidate_operations) {
+      if (frequency_index == 0) candidate_operations->clear();
+      candidate_operations->push_back(candidate_operation);
+    }
     const AdaptiveContext& incoming =
         contexts[begin][frequency_index];
     const AdaptiveContext& outgoing =
@@ -3193,12 +3362,17 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
   std::vector<std::vector<std::vector<AdaptiveContext>>> reference_contexts(
       ray_count);
   std::vector<std::vector<AdaptiveSegment>> compressed(ray_count);
+  std::vector<CachedOperatorPartition> compressed_caches(ray_count);
+  std::vector<CachedOperatorPartition> reference_caches(ray_count);
+  std::vector<CachedOperatorPartition> next_compressed_caches(ray_count);
   for (std::size_t ray = 0; ray < ray_count; ++ray) {
+    const std::vector<AdaptiveSegment> old_reference = rays[ray].segments;
     reference[ray] = rays[ray].segments;
     std::sort(reference[ray].begin(), reference[ray].end(),
               [](const AdaptiveSegment& first, const AdaptiveSegment& second) {
                 return first.lower < second.lower;
               });
+    rays[ray].operator_cache.reorder(old_reference, reference[ray]);
     if (profiler) {
       profiler->counters.reference_segments_before_compression +=
           reference[ray].size();
@@ -3208,10 +3382,13 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
       }
     }
     compressed[ray] = reference[ray];
+    reference_caches[ray] = rays[ray].operator_cache;
+    compressed_caches[ray] = rays[ray].operator_cache;
     if (!reference[ray].empty()) {
       reference_contexts[ray] = build_segment_pilot_contexts(
           reference[ray], frequencies, options.length_scale_cm, image_scales,
-          profiler, rff_profile::OperatorPurpose::CompressionContext);
+          profiler, rff_profile::OperatorPurpose::CompressionContext,
+          &reference_caches[ray]);
     }
   }
 
@@ -3242,7 +3419,8 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
       }
       contexts[ray] = build_segment_pilot_contexts(
           segments, frequencies, options.length_scale_cm, image_scales,
-          profiler, rff_profile::OperatorPurpose::CompressionContext);
+          profiler, rff_profile::OperatorPurpose::CompressionContext,
+          &compressed_caches[ray]);
       for (std::size_t first = 0; first + 1 < segments.size(); ++first) {
         if (profiler) ++profiler->counters.adjacent_segment_pairs_considered;
         if (segments[first].sample.opaque ||
@@ -3271,6 +3449,11 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     for (std::size_t ray = 0; ray < ray_count; ++ray) {
       merged_candidates[ray].resize(accepted[ray].size());
     }
+    std::vector<std::vector<std::vector<SegmentOperator>>>
+        merged_candidate_operators(ray_count);
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      merged_candidate_operators[ray].resize(accepted[ray].size());
+    }
     bool any_merge = false;
     CachedOperatorPartition candidate_cache;
     candidate_cache.enabled =
@@ -3288,18 +3471,22 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
           (rays[candidate.ray].domain_max -
            rays[candidate.ray].visible_min) *
           options.length_scale_cm;
+      std::vector<SegmentOperator> candidate_operations;
       if (merged_operator_matches(
               segments, first, first + 2, merged, frequencies,
               contexts[candidate.ray], total_ray_length_cm,
               options.length_scale_cm, options.integration_tolerance,
               profiler,
-              &rays[candidate.ray].operator_cache,
-              &candidate_cache)) {
+              &compressed_caches[candidate.ray],
+              &candidate_cache,
+              &candidate_operations)) {
         if (profiler) {
           ++profiler->counters.merger_candidates_satisfied;
         }
         accepted[candidate.ray][first] = true;
         merged_candidates[candidate.ray][first] = merged;
+        merged_candidate_operators[candidate.ray][first] =
+            std::move(candidate_operations);
         any_merge = true;
       }
     }
@@ -3308,10 +3495,19 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
     }
     if (profiler) ++profiler->counters.compression_passes_with_mergers;
 
+    std::vector<CachedOperatorPartition> next_compressed_caches(ray_count);
+    for (std::size_t ray = 0; ray < ray_count; ++ray) {
+      next_compressed_caches[ray] = rays[ray].operator_cache;
+      next_compressed_caches[ray].resize_replace(
+          compressed[ray].size(), frequencies.size());
+    }
     for (std::size_t ray = 0; ray < ray_count; ++ray) {
       std::vector<AdaptiveSegment> next;
+      next_compressed_caches[ray] =
+          compressed_caches[ray];
       next.reserve(compressed[ray].size());
       std::size_t segment = 0;
+      std::size_t next_segment = 0;
       while (segment < compressed[ray].size()) {
         if (segment + 1 < compressed[ray].size() &&
             accepted[ray][segment]) {
@@ -3332,13 +3528,31 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
             }
           }
           next.push_back(merged_candidates[ray][segment]);
+          for (std::size_t frequency = 0;
+               frequency < frequencies.size(); ++frequency) {
+            if (frequency < merged_candidate_operators[ray][segment].size()) {
+              next_compressed_caches[ray].set(
+                  next, next_segment, frequency,
+                  (next.back().upper - next.back().lower) *
+                      options.length_scale_cm,
+                  merged_candidate_operators[ray][segment][frequency]);
+            }
+          }
           segment += 2;
+          ++next_segment;
         } else {
           next.push_back(compressed[ray][segment]);
+          for (std::size_t frequency = 0;
+               frequency < frequencies.size(); ++frequency) {
+            next_compressed_caches[ray].copy_entry(
+                compressed_caches[ray], segment, next_segment, frequency);
+          }
           ++segment;
+          ++next_segment;
         }
       }
       compressed[ray] = std::move(next);
+      compressed_caches[ray] = std::move(next_compressed_caches[ray]);
     }
   }
 
@@ -3359,12 +3573,12 @@ std::vector<std::vector<AdaptiveSegment>> compress_analytical_rays(
           reference[ray], frequency, options.length_scale_cm,
           profiler,
           rff_profile::OperatorPurpose::FinalCompressionReference,
-          &rays[ray].operator_cache, frequency_index);
+          &reference_caches[ray], frequency_index);
       const double compressed_intensity = integrate_adaptive_ray(
           compressed[ray], frequency, options.length_scale_cm,
           profiler,
           rff_profile::OperatorPurpose::FinalCompressionCandidate,
-          &rays[ray].operator_cache, frequency_index);
+          &compressed_caches[ray], frequency_index);
       const double budget =
           options.integration_tolerance *
           reference_contexts[ray].front()[frequency_index].ray_intensity;
@@ -3725,7 +3939,7 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         ray.segments.push_back({middle, upper, right, depth + 1});
         ray.operator_cache.enabled =
             !options.disable_longitudinal_operator_cache;
-        ray.operator_cache.resize(ray.segments.size(), frequencies.size());
+        ray.operator_cache.resize_append(ray.segments.size(), frequencies.size());
         const double half_length_cm =
             (upper - lower) * options.length_scale_cm * 0.5;
         for (std::size_t frequency_index = 0;
@@ -3959,17 +4173,20 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
       std::vector<VerificationProbe> probes;
       for (std::size_t ray = 0; ray < ray_count; ++ray) {
         auto& segments = rays[ray].segments;
+        const std::vector<AdaptiveSegment> old_segments = segments;
         std::sort(segments.begin(), segments.end(),
                   [](const AdaptiveSegment& first,
                      const AdaptiveSegment& second) {
                     return first.lower < second.lower;
                   });
+        rays[ray].operator_cache.reorder(old_segments, segments);
         if (segments.empty()) {
           continue;
         }
         contexts[ray] = build_segment_pilot_contexts(
             segments, frequencies, options.length_scale_cm, image_scales,
-            profiler, rff_profile::OperatorPurpose::ReferenceContext);
+            profiler, rff_profile::OperatorPurpose::ReferenceContext,
+            &rays[ray].operator_cache);
         for (std::size_t segment = 0; segment < segments.size(); ++segment) {
           const AdaptiveSegment& current = segments[segment];
           const double middle =
@@ -3997,12 +4214,16 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
               rff_profile::AnalyticalStage::ReferenceVerification);
       std::vector<std::vector<AdaptiveSegment>> verified_segments(ray_count);
       std::vector<std::vector<AdaptiveSegment>> probe_segments(ray_count);
+      std::vector<CachedOperatorPartition> probe_caches(ray_count);
+      std::vector<CachedOperatorPartition> verified_caches(ray_count);
       std::vector<std::vector<bool>> local_refinement(ray_count);
       std::vector<bool> ray_needs_refinement(ray_count, false);
       for (std::size_t ray = 0; ray < ray_count; ++ray) {
         verified_segments[ray].reserve(rays[ray].segments.size());
         probe_segments[ray].reserve(rays[ray].segments.size() * 2);
         local_refinement[ray].assign(rays[ray].segments.size(), false);
+        probe_caches[ray] = rays[ray].operator_cache;
+        verified_caches[ray] = rays[ray].operator_cache;
       }
       for (const VerificationProbe& probe : probes) {
         if (profiler) {
@@ -4020,6 +4241,8 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
         probe_segments[probe.ray].push_back(
             {segment.lower + (segment.upper - segment.lower) * 0.5,
              segment.upper, right, segment.depth + 1});
+        const std::size_t probe_left_index =
+            probe_segments[probe.ray].size() - 2;
         if (profiler) {
           profiler->counters.probe_segments_generated += 2;
           if (profiler->detail) {
@@ -4040,7 +4263,30 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
             left_operations, right_operations, missed_emission, false,
             profiler,
             rff_profile::OperatorPurpose::ReferenceVerificationCoarse,
-            rff_profile::OperatorPurpose::ReferenceVerificationFine);
+            rff_profile::OperatorPurpose::ReferenceVerificationFine,
+            &rays[probe.ray].operator_cache,
+            &rays[probe.ray].segments,
+            probe.segment);
+        probe_caches[probe.ray].resize_append(
+            probe_segments[probe.ray].size(), frequencies.size());
+        for (std::size_t frequency_index = 0;
+             frequency_index < frequencies.size(); ++frequency_index) {
+          const double left_length =
+              (probe_segments[probe.ray][probe_left_index].upper -
+               probe_segments[probe.ray][probe_left_index].lower) *
+              options.length_scale_cm;
+          const double right_length =
+              (probe_segments[probe.ray][probe_left_index + 1].upper -
+               probe_segments[probe.ray][probe_left_index + 1].lower) *
+              options.length_scale_cm;
+          probe_caches[probe.ray].set(
+              probe_segments[probe.ray], probe_left_index, frequency_index,
+              left_length, left_operations[frequency_index]);
+          probe_caches[probe.ray].set(
+              probe_segments[probe.ray], probe_left_index + 1,
+              frequency_index, right_length,
+              right_operations[frequency_index]);
+        }
         if (missed_emission) {
           restart_with_finer_pilot = true;
           break;
@@ -4067,8 +4313,39 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           verified_segments[probe.ray].push_back(
               {segment.lower + (segment.upper - segment.lower) * 0.5,
                segment.upper, right, segment.depth + 1});
+          verified_caches[probe.ray].resize_append(
+              verified_segments[probe.ray].size(), frequencies.size());
+          const std::size_t verified_left_index =
+              verified_segments[probe.ray].size() - 2;
+          for (std::size_t frequency_index = 0;
+               frequency_index < frequencies.size(); ++frequency_index) {
+            verified_caches[probe.ray].set(
+                verified_segments[probe.ray], verified_left_index,
+                frequency_index,
+                (verified_segments[probe.ray][verified_left_index].upper -
+                 verified_segments[probe.ray][verified_left_index].lower) *
+                    options.length_scale_cm,
+                left_operations[frequency_index]);
+            verified_caches[probe.ray].set(
+                verified_segments[probe.ray], verified_left_index + 1,
+                frequency_index,
+                (verified_segments[probe.ray][verified_left_index + 1].upper -
+                 verified_segments[probe.ray][verified_left_index + 1].lower) *
+                    options.length_scale_cm,
+                right_operations[frequency_index]);
+          }
         } else {
           verified_segments[probe.ray].push_back(segment);
+          verified_caches[probe.ray].resize_append(
+              verified_segments[probe.ray].size(), frequencies.size());
+          const std::size_t verified_index =
+              verified_segments[probe.ray].size() - 1;
+          for (std::size_t frequency_index = 0;
+               frequency_index < frequencies.size(); ++frequency_index) {
+            verified_caches[probe.ray].copy_entry(
+                rays[probe.ray].operator_cache, probe.segment,
+                verified_index, frequency_index);
+          }
         }
       }
       if (restart_with_finer_pilot) {
@@ -4085,11 +4362,13 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
           const double current_intensity = integrate_adaptive_ray(
               rays[ray].segments, frequency,
               options.length_scale_cm, profiler,
-              rff_profile::OperatorPurpose::ReferenceRayIntegration);
+              rff_profile::OperatorPurpose::ReferenceRayIntegration,
+              &rays[ray].operator_cache, frequency_index);
           const double probe_intensity = integrate_adaptive_ray(
               probe_segments[ray], frequency,
               options.length_scale_cm, profiler,
-              rff_profile::OperatorPurpose::ProbeRayIntegration);
+              rff_profile::OperatorPurpose::ProbeRayIntegration,
+              &probe_caches[ray], frequency_index);
           if (profiler) ++profiler->counters.global_intensity_comparisons;
           const double budget =
               options.integration_tolerance *
@@ -4137,8 +4416,12 @@ AdaptiveRaySamples build_adaptive_analytical_ray_samples(
                 "adaptive longitudinal ray exceeds the segment limit");
           }
           rays[ray].segments = std::move(probe_segments[ray]);
+          rays[ray].operator_cache =
+              std::move(probe_caches[ray]);
         } else {
           rays[ray].segments = std::move(verified_segments[ray]);
+          rays[ray].operator_cache =
+              std::move(verified_caches[ray]);
         }
       }
       if (all_rays_converged) {
