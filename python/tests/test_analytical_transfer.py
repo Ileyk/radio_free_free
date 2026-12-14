@@ -194,9 +194,25 @@ class AnalyticalTransferTests(unittest.TestCase):
             report = report_path.read_text()
             ordinary_report = ordinary_report_path.read_text()
             report_rows = list(csv.reader(report.splitlines()))
+            uncached_report_path = directory / "uncached.csv"
+            uncached_values, _ = self.run_transfer(
+                model_path,
+                directory / "uncached-profiled.csv",
+                2,
+                4,
+                (
+                    "--adaptive-longitudinal",
+                    "--disable-longitudinal-operator-cache",
+                    "--longitudinal-profile",
+                    str(uncached_report_path),
+                    "--longitudinal-profile-detail",
+                ),
+            )
+            uncached_report = uncached_report_path.read_text()
 
         np.testing.assert_array_equal(detailed_values, ordinary_values)
         np.testing.assert_array_equal(detailed_values, disabled_values)
+        np.testing.assert_array_equal(detailed_values, uncached_values)
         self.assertIn("rays_submitted", report)
         self.assertIn("inclusive_stage,ray_geometry", report)
         self.assertIn("analytical_stage,initial_pilot", report)
@@ -206,11 +222,14 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertIn("counter,visible_rays,all,4", report)
         self.assertIn("counter,occulted_rays,all,0", report)
         self.assertIn("counter,pilot_attempts,all,4", report)
-        self.assertIn("counter,operator_constructions,all,1632", report)
+        self.assertIn("counter,operator_constructions,all,1368", report)
+        self.assertIn("counter,operator_cache_hits,all,264", report)
+        self.assertIn("counter,operator_constructions,all,1632", uncached_report)
+        self.assertIn("counter,operator_cache_hits,all,0", uncached_report)
         purpose_total = sum(
             int(line.rsplit(",", 1)[1])
             for line in report.splitlines()
-            if line.startswith("operator_purpose,")
+            if line.startswith("operator_purpose_requests,")
         )
         self.assertEqual(purpose_total, 1632)
         self.assertTrue(all(len(row) == 4 for row in report_rows))

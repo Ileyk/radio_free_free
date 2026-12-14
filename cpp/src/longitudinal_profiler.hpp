@@ -148,6 +148,9 @@ struct LongitudinalCounters {
 
   std::uint64_t operator_requests = 0;
   std::uint64_t operator_constructions = 0;
+  std::uint64_t operator_cache_hits = 0;
+  std::uint64_t operator_cache_length_misses = 0;
+  std::uint64_t peak_operator_cache_entries = 0;
   std::uint64_t nontrivial_operator_constructions = 0;
   std::uint64_t identity_operator_constructions = 0;
 
@@ -165,6 +168,12 @@ struct LongitudinalCounters {
   std::array<std::uint64_t,
              static_cast<std::size_t>(OperatorPurpose::Count)>
       operator_purpose_requests{};
+  std::array<std::uint64_t,
+             static_cast<std::size_t>(OperatorPurpose::Count)>
+      operator_purpose_constructions{};
+  std::array<std::uint64_t,
+             static_cast<std::size_t>(OperatorPurpose::Count)>
+      operator_purpose_cache_hits{};
 };
 
 struct RayProfile {
@@ -397,6 +406,9 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
   RFF_PROFILE_COUNTER(analytical_batch_max);
   RFF_PROFILE_COUNTER(operator_requests);
   RFF_PROFILE_COUNTER(operator_constructions);
+  RFF_PROFILE_COUNTER(operator_cache_hits);
+  RFF_PROFILE_COUNTER(operator_cache_length_misses);
+  RFF_PROFILE_COUNTER(peak_operator_cache_entries);
   RFF_PROFILE_COUNTER(nontrivial_operator_constructions);
   RFF_PROFILE_COUNTER(identity_operator_constructions);
   RFF_PROFILE_COUNTER(individual_segment_view_allocations);
@@ -428,8 +440,14 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
       "final_compression_candidate"};
   for (std::size_t i = 0;
        i < static_cast<std::size_t>(OperatorPurpose::Count); ++i) {
-    out << "operator_purpose," << operator_purpose_names[i] << ",all,"
+    out << "operator_purpose_requests," << operator_purpose_names[i] << ",all,"
         << counters.operator_purpose_requests[i] << '\n';
+    out << "operator_purpose_constructions,"
+        << operator_purpose_names[i] << ",all,"
+        << counters.operator_purpose_constructions[i] << '\n';
+    out << "operator_purpose_cache_hits,"
+        << operator_purpose_names[i] << ",all,"
+        << counters.operator_purpose_cache_hits[i] << '\n';
   }
 
   const double compression_factor =
@@ -448,6 +466,13 @@ inline void LongitudinalProfiler::write_report(const std::string& path) const {
           : 0.0;
   out << "derived,segment_fraction_removed,all,"
       << removed_fraction << '\n';
+  const double hit_fraction =
+      counters.operator_requests > 0
+          ? static_cast<double>(counters.operator_cache_hits) /
+                static_cast<double>(counters.operator_requests)
+          : 0.0;
+  out << "derived,operator_cache_hit_fraction,all,"
+      << hit_fraction << '\n';
 
   for (std::size_t i = 0; i < stages.size(); ++i) {
     out << "inclusive_stage," << stage_name(static_cast<Stage>(i)) << ",all,"

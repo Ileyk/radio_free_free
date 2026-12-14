@@ -332,7 +332,10 @@ same error budget. Pilot reconstruction and convergence verification are
 performed independently for each ray, so a missed-emission feature in one ray
 does not restart refinement for other image rays. Opaque surfaces are
 intersected analytically before refinement, so only visible material is
-sampled. The adaptive tolerance
+sampled. Transfer operators are reused with exact physical-sample and
+segment-length matching throughout reference verification and compression.
+Use `--disable-longitudinal-operator-cache` for uncached numerical comparisons.
+The adaptive tolerance
 controls longitudinal sampling; image-plane resolution remains independently
 controlled by `--image-resolution`.
 
