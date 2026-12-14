@@ -124,7 +124,7 @@ class AnalyticalTransferTests(unittest.TestCase):
             np.testing.assert_array_equal(*outputs)
             for transverse, longitudinal, references, safety in (
                 (0.1, 0.01, 2, 1), (0.01, 0.001, 3, 1),
-                (0.04, 0.001, 7, 1), (0.01, 0.001, 3, 0.1),
+                (0.04, 0.001, 7, 1),
                 (0.1, 0.001, 3, 1), (0.01, 0.01, 3, 1),
                 (0.01, 0.003, 3, 1)
             ):
@@ -165,6 +165,12 @@ class AnalyticalTransferTests(unittest.TestCase):
                     model, directory / "limited.csv", 2, 4,
                     ("--adaptive-transverse", "--transverse-maximum-rays", "10"))
             self.assertIn("maximum ray count", failure.exception.stderr)
+            with (directory / "limited_transverse_diagnostics.csv").open(
+                    newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertTrue(all(row["converged"] == "false" and
+                                "maximum ray count" in row["reason"] for row in rows))
+            self.assertTrue(all(np.isnan(float(row["integrated_spectrum"])) for row in rows))
             depth_options = ("--adaptive-transverse", "--transverse-maximum-depth",
                              "2", "--transverse-opaque-boundary-minimum-depth", "0")
             self.run_transfer(model, directory / "depth-ok.csv", 1, 4,
@@ -174,6 +180,23 @@ class AnalyticalTransferTests(unittest.TestCase):
                                   depth_options)
             self.assertIn("maximum depth prevents shifted verification",
                           failure.exception.stderr)
+            with (directory / "depth-limit_transverse_diagnostics.csv").open(
+                    newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertTrue(all(row["converged"] == "false" and
+                                row["maximum_depth"] == "2" and
+                                "shifted verification" in row["reason"] for row in rows))
+            self.assertTrue(all(float(row["integrated_spectrum"]) == 0 for row in rows))
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                self.run_transfer(model, directory / "probe-limit.csv", 1, 4,
+                                  ("--adaptive-transverse",
+                                   "--transverse-maximum-rays", "21"))
+            self.assertIn("maximum ray count", failure.exception.stderr)
+            with (directory / "probe-limit_transverse_diagnostics.csv").open(
+                    newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertTrue(all(row["converged"] == "false" and
+                                row["maximum_depth"] == "2" for row in rows))
 
     def test_transverse_weighted_longitudinal_revalidation(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -232,6 +255,46 @@ class AnalyticalTransferTests(unittest.TestCase):
                          adaptive["compression_discrepancy", frequency])
                 self.assertLessEqual(error, 0.01 * probe * (1 + 1e-14))
 
+    def test_transverse_tight_tolerances_against_converged_spectrum(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            model = self.write_model(directory)
+            model.write_text(
+                model.read_text()
+                .replace("return np.ones_like(x1)",
+                         "return 1+0.25*np.cos(np.pi*x1)+0.15*np.sin(np.pi*x2)")
+                .replace("return 1.0\ndef electron",
+                         "return 1+0.2*np.sin(np.pi*x1)*np.cos(np.pi*x2)\ndef electron")
+                .replace("return 1.0\ndef ion_",
+                         "return 0.9+0.1*np.cos(np.pi*x2)\ndef ion_"))
+            common = ("--n0", "1e7", "--relative-intensity-threshold", "1e-12")
+            coarse, _ = self.run_transfer(model, directory / "coarse.csv", 32, 8,
+                                          common)
+            reference, _ = self.run_transfer(model, directory / "reference.csv",
+                                             128, 16, common)
+            self.assertLess(float(np.max(np.abs(coarse / reference - 1))), 1e-7)
+            for tolerance, reference_count, shifted in ((1e-3, 2, True),
+                                                        (1e-4, 3, False)):
+                with self.subTest(tolerance=tolerance, shifted=shifted):
+                    options = (*common, "--reference-frequency-count",
+                               str(reference_count), "--adaptive-longitudinal",
+                               "--integration-tolerance", "1e-5",
+                               "--longitudinal-error-normalization", "pilot_image_mean",
+                               "--adaptive-transverse", "--transverse-relative-tolerance",
+                               str(tolerance))
+                    if not shifted:
+                        options += ("--no-transverse-shifted-verification",)
+                    output = directory / "tight.csv"
+                    values, _ = self.run_transfer(model, output, 2, 4, options)
+                    self.assertLess(float(np.max(np.abs(values / reference - 1))),
+                                    0.05 * tolerance)
+                    with (directory / "tight_transverse_profile.csv").open(
+                            newline="") as stream:
+                        profile = {row["metric"]: int(row["value"])
+                                   for row in csv.DictReader(stream)}
+                    self.assertGreater(profile["unique_ray_evaluations"], 0)
+                    self.assertGreater(profile["longitudinal_reconstructions"], 0)
+
     def test_transverse_opaque_boundaries_and_compact_clump(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory)
@@ -279,8 +342,8 @@ class AnalyticalTransferTests(unittest.TestCase):
             model = self.write_model(directory)
             model.write_text(model.read_text().replace(
                 "return np.ones_like(x1)",
-                "return np.where((x1-0.125)**2+(x2-0.125)**2"
-                " < 0.06**2, 1.0, 0.0)"))
+                "return np.where((x1-(0.25-0.25/np.sqrt(3)))**2+"
+                "(x2-(0.25-0.25/np.sqrt(3)))**2 < 0.06**2, 1.0, 0.0)"))
             options = ("--adaptive-transverse", "--transverse-relative-tolerance",
                        "0.2", "--relative-intensity-threshold", "1e-12")
             missed, _ = self.run_transfer(
@@ -293,6 +356,16 @@ class AnalyticalTransferTests(unittest.TestCase):
             np.testing.assert_array_equal(missed, np.zeros(3))
             self.assertTrue(np.all(detected > 0))
             np.testing.assert_array_equal(detected, repeated)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.run_transfer(model, directory / "failed.csv", 1, 4,
+                                  (*options, "--transverse-maximum-depth", "3",
+                                   "--transverse-opaque-boundary-minimum-depth", "0"))
+            with (directory / "failed_transverse_diagnostics.csv").open(
+                    newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertTrue(all(row["converged"] == "false" and
+                                "alternative verification failed" in row["reason"] and
+                                float(row["shifted_local_error"]) > 0 for row in rows))
 
     def test_transverse_spherical_wind_and_inclined_disk(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -409,6 +482,7 @@ class AnalyticalTransferTests(unittest.TestCase):
             model = self.write_model(directory)
             invalid = (
                 ("--transverse-relative-tolerance", "-1"),
+                ("--transverse-error-safety-factor", "0.5"),
                 ("--transverse-absolute-tolerance", "-1"),
                 ("--transverse-refinement-batch-size", "0"),
                 ("--transverse-maximum-depth", "1"),

@@ -22,11 +22,17 @@ struct Key {
   std::size_t root = 0;
   std::uint64_t path = 0;
   unsigned level = 0;
+  unsigned probe = 0;
 
   bool operator<(const Key& other) const {
-    return std::tie(root, level, path) <
-           std::tie(other.root, other.level, other.path);
+    return std::tie(root, level, path, probe) <
+           std::tie(other.root, other.level, other.path, other.probe);
   }
+};
+
+class ConvergenceFailure : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
 };
 
 struct Cell {
@@ -69,16 +75,16 @@ class Quadtree {
       : frequency_count_(frequency_count), maximum_depth_(maximum_depth),
         maximum_rays_(maximum_rays), batch_size_(batch_size),
         safety_factor_(safety_factor), evaluator_(std::move(evaluator)) {
-    if (nx == 0 || ny == 0 || nx > maximum_rays / ny ||
+    if (nx == 0 || ny == 0 ||
         !(u_min < u_max) || !(v_min < v_max) ||
         !(length_scale_cm > 0.0) || !std::isfinite(length_scale_cm) ||
         frequency_count == 0 || maximum_depth == 0 || maximum_depth > 30 ||
-        maximum_rays == 0 || batch_size == 0 || !(safety_factor > 0.0) ||
+        maximum_rays == 0 || batch_size == 0 || !(safety_factor >= 1.0) ||
         !std::isfinite(safety_factor) || !evaluator_) {
       throw std::invalid_argument("invalid transverse quadtree configuration");
     }
-    if (nx * ny > maximum_rays / 5) {
-      throw std::runtime_error("transverse maximum ray count exceeded");
+    if (nx > maximum_rays / ny || nx * ny > maximum_rays / 5) {
+      throw ConvergenceFailure("transverse maximum ray count exceeded");
     }
     const long double scale = static_cast<long double>(length_scale_cm) *
                               length_scale_cm;
@@ -138,12 +144,26 @@ class Quadtree {
     std::vector<RayRequest> requests;
     for (const Cell& cell : effective_cells()) {
       if (cell.key.level + 1 > maximum_depth_) {
-        throw std::runtime_error(
+        throw ConvergenceFailure(
             "transverse maximum depth prevents shifted verification");
       }
-      auto ray = request(children(cell)[0]);
-      ray.area = cell.area;
-      requests.push_back(ray);
+      const auto centre = request(cell);
+      const double du = (cell.u_max - cell.u_min) / (2 * std::sqrt(3.0));
+      const double dv = (cell.v_max - cell.v_min) / (2 * std::sqrt(3.0));
+      const double orientation =
+          ((cell.key.root ^ cell.key.path ^ (cell.key.path >> 1)) & 1) ? -1 : 1;
+      for (unsigned probe = 1; probe <= 2; ++probe) {
+        const double sign = probe == 1 ? -1 : 1;
+        Key key = cell.key;
+        key.probe = probe;
+        const double u = centre.u + sign * du;
+        const double v = centre.v + sign * orientation * dv;
+        if (u == centre.u || v == centre.v || !(cell.area / 2 > 0)) {
+          throw ConvergenceFailure(
+              "transverse shifted verification exceeds numerical precision");
+        }
+        requests.push_back({key, u, v, cell.area / 2});
+      }
     }
     sample_requests(requests);
     return requests;
@@ -201,7 +221,7 @@ class Quadtree {
         throw std::invalid_argument("invalid transverse refinement selection");
       }
       if (leaves_[index].key.level + 2 > maximum_depth_) {
-        throw std::runtime_error("transverse maximum depth prevents refinement");
+        throw ConvergenceFailure("transverse maximum depth prevents refinement");
       }
       selected[index] = true;
     }
@@ -239,7 +259,7 @@ class Quadtree {
                             (mandatory && mandatory(cell));
       if (cell.key.level + 2 > maximum_depth_) {
         if (required) {
-          throw std::runtime_error(
+          throw ConvergenceFailure(
               "transverse maximum depth prevents mandatory refinement");
         }
         continue;
@@ -320,7 +340,7 @@ class Quadtree {
       }
     }
     if (missing.size() > maximum_rays_ - std::min(maximum_rays_, rays_.size())) {
-      throw std::runtime_error("transverse maximum ray count exceeded");
+      throw ConvergenceFailure("transverse maximum ray count exceeded");
     }
     auto it = missing.begin();
     while (it != missing.end()) {

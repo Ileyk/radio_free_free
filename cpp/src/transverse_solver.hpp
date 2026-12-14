@@ -2,7 +2,6 @@
 
 struct TransverseRayEvaluation {
   AdaptiveRaySamples samples;
-  std::vector<LongitudinalRayDiagnostics> diagnostics;
   std::vector<std::vector<double>> intensity;
   std::vector<std::vector<double>> stops;
 };
@@ -17,7 +16,7 @@ struct TransverseTiming {
   std::size_t reconstructed_rays = 0;
   std::size_t verification_rays = 0;
   std::size_t geometric_refinements = 0;
-  std::size_t peak_cached_bytes = 0;
+  std::size_t peak_exploratory_batch_bytes = 0;
 };
 
 std::string transverse_filename(const std::string& spectrum,
@@ -48,7 +47,7 @@ TransverseRayEvaluation evaluate_transverse_rays(
     profiler->counters.global_pilot_extra_bytes = 0;
   }
   result.samples = build_analytical_ray_samples(
-      model, image, options, coordinates, profiler, &weights, &result.diagnostics);
+      model, image, options, coordinates, profiler, &weights);
   if (profiler && cumulative_profile) {
     auto& counters = profiler->counters;
     if (options.longitudinal_error_normalization == "pilot_image_mean") {
@@ -217,9 +216,9 @@ void run_transverse_analytical(
     const AnalyticalModel& model, const ImageGeometry& image,
     const Options& options, rff_profile::LongitudinalProfiler* final_profiler) {
   using rff::transverse::Cell;
-  using rff::transverse::Key;
   using rff::transverse::RayRequest;
   using rff::transverse::Totals;
+  using rff::transverse::ConvergenceFailure;
   const auto overall_start = std::chrono::steady_clock::now();
   const auto reference_frequencies = adaptive_reference_frequencies(options);
   const auto reference_indices = adaptive_reference_frequency_indices(options);
@@ -229,41 +228,33 @@ void run_transverse_analytical(
       final_profiler ? *final_profiler : rff_profile::LongitudinalProfiler(false);
   exploratory_profiler.detail = false;
   auto* exploratory = final_profiler ? &exploratory_profiler : nullptr;
-  struct CachedRay {
-    AdaptiveRaySamples samples;
-    std::size_t index;
-    double provisional_weight;
-    std::shared_ptr<const std::vector<LongitudinalRayDiagnostics>> diagnostics;
-    std::vector<double> stops;
-  };
-  std::map<Key, CachedRay> cached_rays;
-  std::size_t cached_bytes = 0;
   const auto evaluator = [&](const std::vector<RayRequest>& requests) {
     auto evaluated = evaluate_transverse_rays(
         model, image, options, requests, reference_frequencies, exploratory, timing,
         true);
-    cached_bytes += evaluated.samples.segments.span() * sizeof(double) +
-                    evaluated.samples.offsets.extent(0) * sizeof(std::size_t);
-    timing.peak_cached_bytes = std::max(timing.peak_cached_bytes, cached_bytes);
-    auto diagnostics =
-        std::make_shared<const std::vector<LongitudinalRayDiagnostics>>(
-            std::move(evaluated.diagnostics));
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      cached_rays.emplace(
-          requests[i].key,
-          CachedRay{evaluated.samples, i, requests[i].area, diagnostics,
-                    std::move(evaluated.stops[i])});
-    }
+    const std::size_t bytes = evaluated.samples.segments.span() * sizeof(double) +
+                              evaluated.samples.offsets.extent(0) * sizeof(std::size_t);
+    timing.peak_exploratory_batch_bytes =
+        std::max(timing.peak_exploratory_batch_bytes, bytes);
     return evaluated.intensity;
   };
+  std::unique_ptr<rff::transverse::Quadtree> tree_ptr;
+  const long double unavailable = std::numeric_limits<long double>::quiet_NaN();
+  std::vector<long double> verification_signed(reference_frequencies.size(), unavailable);
+  std::vector<long double> verification_error(reference_frequencies.size(), unavailable);
+  std::vector<long double> shifted_error(reference_frequencies.size(), unavailable);
+  bool pending_uniform_failure = false;
+  bool pending_shifted_failure = false;
+  try {
   const auto tree_start = std::chrono::steady_clock::now();
   const auto tree_nested_before = timing.longitudinal_ns + timing.reference_transfer_ns;
-  rff::transverse::Quadtree tree(
+  tree_ptr = std::make_unique<rff::transverse::Quadtree>(
       image.nx, image.ny, image.u_min, image.u_max, image.v_min, image.v_max,
       options.length_scale_cm, reference_frequencies.size(),
       static_cast<unsigned>(options.transverse_maximum_depth),
       options.transverse_maximum_rays, options.transverse_refinement_batch_size,
       options.transverse_error_safety_factor, evaluator);
+  auto& tree = *tree_ptr;
   const auto record_tree_work = [&](const auto& start, std::uint64_t previous_nested) {
     const auto elapsed = rff_profile::LongitudinalProfiler::duration_ns(start);
     const auto nested = timing.longitudinal_ns + timing.reference_transfer_ns -
@@ -274,24 +265,6 @@ void run_transverse_analytical(
     timing.tree_construction_refinement_ns += elapsed - nested;
   };
   record_tree_work(tree_start, tree_nested_before);
-  const auto prune_cache = [&]() {
-    std::set<Key> active;
-    for (const auto& ray : tree.coarse_rays()) active.insert(ray.key);
-    for (const auto& ray : tree.fine_rays()) active.insert(ray.key);
-    for (auto it = cached_rays.begin(); it != cached_rays.end();) {
-      if (!active.count(it->first)) it = cached_rays.erase(it);
-      else ++it;
-    }
-    std::set<const void*> allocations;
-    cached_bytes = 0;
-    for (const auto& item : cached_rays) {
-      const auto& samples = item.second.samples;
-      if (allocations.insert(samples.offsets.data()).second) {
-        cached_bytes += samples.segments.span() * sizeof(double) +
-                        samples.offsets.extent(0) * sizeof(std::size_t);
-      }
-    }
-  };
   const auto mandatory = [&](const Cell& cell) {
     return transverse_geometry_requires_refinement(
         cell, model, image,
@@ -305,7 +278,6 @@ void run_transverse_analytical(
     const auto nested_before = timing.longitudinal_ns + timing.reference_transfer_ns;
     tree.refine(selected);
     record_tree_work(start, nested_before);
-    prune_cache();
   };
   const auto validate = [&](const std::vector<RayRequest>& requests,
                             rff_profile::LongitudinalProfiler* profiler) {
@@ -319,9 +291,6 @@ void run_transverse_analytical(
   TransverseRayEvaluation final_rays;
   std::vector<RayRequest> final_requests;
   Totals final_totals;
-  std::vector<long double> verification_signed(reference_frequencies.size());
-  std::vector<long double> verification_error(reference_frequencies.size());
-  std::vector<long double> shifted_error(reference_frequencies.size());
   for (;;) {
     Totals totals = tree.totals(options.transverse_relative_tolerance,
                                 options.transverse_absolute_tolerance);
@@ -332,7 +301,7 @@ void run_transverse_analytical(
       continue;
     }
     if (!totals.converged) {
-      throw std::runtime_error("transverse quadrature did not converge");
+      throw ConvergenceFailure("transverse maximum depth prevents convergence");
     }
 
     const auto verification_start = std::chrono::steady_clock::now();
@@ -351,7 +320,9 @@ void run_transverse_analytical(
     if (!selected.empty() || !totals.converged) {
       timing.verification_ns +=
           rff_profile::LongitudinalProfiler::duration_ns(verification_start);
-      if (selected.empty()) throw std::runtime_error("transverse validation stalled");
+      if (selected.empty()) {
+        throw ConvergenceFailure("transverse maximum depth prevents validation");
+      }
       refine(selected);
       continue;
     }
@@ -378,12 +349,14 @@ void run_transverse_analytical(
       }
     }
     if (!verification_passes) {
+      pending_uniform_failure = true;
       timing.verification_ns +=
           rff_profile::LongitudinalProfiler::duration_ns(verification_start);
       continue;
     }
+    pending_uniform_failure = false;
 
-    std::fill(shifted_error.begin(), shifted_error.end(), 0.0L);
+    std::fill(shifted_error.begin(), shifted_error.end(), unavailable);
     if (options.transverse_verify_shifted_sampling) {
       const auto shifted = tree.shifted_rays();
       const auto shifted_values = validate(shifted, exploratory);
@@ -391,22 +364,25 @@ void run_transverse_analytical(
       std::vector<std::vector<long double>> local(
           tree.leaves().size(), std::vector<long double>(reference_frequencies.size()));
       std::vector<CompensatedSum> errors(reference_frequencies.size());
-      for (std::size_t ray = 0; ray < shifted.size(); ++ray) {
+      for (std::size_t ray = 0; ray < final_requests.size(); ++ray) {
         for (std::size_t f = 0; f < reference_frequencies.size(); ++f) {
           const long double difference = std::abs(
-              weighted_intensity(shifted[ray].area, shifted_values.intensity[ray][f]) -
+              weighted_intensity(shifted[2 * ray].area,
+                                 shifted_values.intensity[2 * ray][f]) +
+              weighted_intensity(shifted[2 * ray + 1].area,
+                                 shifted_values.intensity[2 * ray + 1][f]) -
               weighted_intensity(final_requests[ray].area, final_rays.intensity[ray][f]));
           local[ray / 4][f] += difference;
           errors[f].add(difference);
         }
       }
-      prune_cache();
       bool shifted_passes = true;
       for (std::size_t f = 0; f < reference_frequencies.size(); ++f) {
         shifted_error[f] = errors[f].value();
         if (shifted_error[f] > final_totals.budget[f]) shifted_passes = false;
       }
       if (!shifted_passes) {
+        pending_shifted_failure = true;
         std::vector<std::pair<long double, std::size_t>> ranked;
         for (std::size_t i = 0; i < local.size(); ++i) {
           long double priority = 0.0L;
@@ -431,10 +407,11 @@ void run_transverse_analytical(
         }
         timing.verification_ns +=
             rff_profile::LongitudinalProfiler::duration_ns(verification_start);
-        if (selected.empty()) throw std::runtime_error("shifted verification stalled");
+        if (selected.empty()) throw ConvergenceFailure("shifted verification stalled");
         refine(selected);
         continue;
       }
+      pending_shifted_failure = false;
     }
     if (final_profiler) {
       auto profiled_final = validate(final_requests, final_profiler);
@@ -450,7 +427,6 @@ void run_transverse_analytical(
   }
 
   const auto final_start = std::chrono::steady_clock::now();
-  cached_rays.clear();
   std::vector<double> spectrum;
   spectrum.reserve(frequencies.size());
   for (std::size_t frequency_index = 0;
@@ -542,11 +518,49 @@ void run_transverse_analytical(
           << "transverse_total_inclusive_ns," << timing.tree_ns << '\n'
           << "verification_inclusive_ns," << timing.verification_ns << '\n'
           << "final_full_spectrum_ns," << timing.final_spectrum_ns << '\n'
-          << "peak_cached_longitudinal_payload_bytes," << timing.peak_cached_bytes << '\n';
+          << "peak_exploratory_batch_longitudinal_payload_bytes,"
+          << timing.peak_exploratory_batch_bytes << '\n';
   if (!profile) throw std::runtime_error("failed writing transverse profile");
   if (final_profiler) {
     final_profiler->write_report(options.longitudinal_profile_path);
     exploratory_profiler.write_report(
         transverse_filename(options.output, "_transverse_exploration_longitudinal.csv"));
+  }
+  } catch (const ConvergenceFailure& failure) {
+    Totals totals;
+    unsigned maximum_depth = 0;
+    if (tree_ptr) {
+      totals = tree_ptr->totals(options.transverse_relative_tolerance,
+                                options.transverse_absolute_tolerance);
+      for (const auto& cell : tree_ptr->leaves()) {
+        maximum_depth = std::max(maximum_depth, cell.key.level + 1);
+      }
+    }
+    const std::string path =
+        transverse_filename(options.output, "_transverse_diagnostics.csv");
+    create_output_parent_directories(path);
+    std::ofstream out(path);
+    if (!out) throw std::runtime_error("cannot open transverse failure diagnostics: " + path);
+    std::string reason = failure.what();
+    if (pending_uniform_failure) reason += "; uniform verification failed";
+    if (pending_shifted_failure) reason += "; alternative verification failed";
+    out << std::setprecision(17)
+        << "frequency_hz,integrated_spectrum,estimated_absolute_error,"
+           "estimated_relative_error,verification_signed_difference,"
+           "verification_absolute_difference,verification_local_error,"
+           "shifted_local_error,budget,converged,maximum_depth,reason\n";
+    for (std::size_t f = 0; f < reference_frequencies.size(); ++f) {
+      const auto spectrum = tree_ptr ? totals.spectrum[f] : unavailable;
+      const auto error = tree_ptr ? totals.error[f] : unavailable;
+      const auto budget = tree_ptr ? totals.budget[f] : unavailable;
+      const auto relative = spectrum > 0 ? error / spectrum : unavailable;
+      out << reference_frequencies[f] << ',' << spectrum << ',' << error << ','
+          << relative << ',' << verification_signed[f] << ','
+          << std::abs(verification_signed[f]) << ',' << verification_error[f] << ','
+          << shifted_error[f] << ',' << budget << ",false," << maximum_depth << ','
+          << rff_profile::csv_escape(reason) << '\n';
+    }
+    if (!out) throw std::runtime_error("failed writing transverse failure diagnostics: " + path);
+    throw;
   }
 }

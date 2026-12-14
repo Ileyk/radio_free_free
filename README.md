@@ -433,8 +433,11 @@ verification is required; setting `verify_convergence = false` is rejected when
 adaptive transverse integration is enabled. Command-line options use the
 `--transverse-` prefix; use `--no-transverse-shifted-verification` to disable
 the deterministic shifted probe.
-Shifted probes require one additional depth beyond the candidate final
-quadrature and also obey the maximum-depth limit.
+Each effective cell uses a pair of opposite Gauss points with half-area
+weights and alternating diagonals. Their combined contribution is compared
+with the midpoint, so linear variations cancel. Shifted probes require one
+additional depth beyond the candidate final quadrature and obey the depth and
+unique-ray limits. The error safety factor must be at least one.
 
 Opaque-object projection bounds trigger mandatory refinement to the configured
 depth. The bounds are conservative and may refine cells beyond the actual
@@ -451,9 +454,12 @@ weights and the configured longitudinal normalization. This correctness-first
 approach can be expensive, especially with tight tolerances.
 
 The spectrum metadata records the final partition and reference frequencies.
-`<stem>_transverse_diagnostics.csv` reports per-reference-frequency errors;
+`<stem>_transverse_diagnostics.csv` reports per-reference-frequency errors.
+If a convergence safeguard is reached, it instead records `converged=false`,
+the reason, current estimates, and the latest available verification errors;
+unavailable values are `nan`. No new spectrum is written on failure.
 `<stem>_transverse_profile.csv` reports work, inclusive timings and estimated
-cached-segment payload. `<stem>_transverse.vtk` contains terminal quads and
+peak exploratory batch segment payload. `<stem>_transverse.vtk` contains terminal quads and
 their reference-frequency indicators. Adaptive stop-surface files are VTK point
 clouds, not regularly connected surfaces. With longitudinal profiling enabled,
 the requested profile contains the final weighted quadrature; cumulative

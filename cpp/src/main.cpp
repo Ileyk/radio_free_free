@@ -1019,6 +1019,7 @@ Options parse_command_line_options(int argc, char** argv) {
   }
   if (options.transverse_relative_tolerance < 0.0 ||
       options.transverse_absolute_tolerance < 0.0 ||
+      options.transverse_error_safety_factor < 1.0 ||
       options.transverse_maximum_depth > 30 ||
       options.transverse_minimum_depth > options.transverse_maximum_depth ||
       options.transverse_opaque_boundary_minimum_depth >

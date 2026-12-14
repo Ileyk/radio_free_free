@@ -1,6 +1,7 @@
 #include "../src/transverse_quadtree.hpp"
 
 #include <cmath>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -61,6 +62,7 @@ void test_gaussians_and_limits() {
                         std::exp(-(ray.u - 0.4) * (ray.u - 0.4) -
                                  (ray.v + 0.3) * (ray.v + 0.3))});
     }
+
     return values;
   });
   while (true) {
@@ -97,10 +99,93 @@ void test_gaussians_and_limits() {
   }
   require(failed, "maximum ray count did not prevent verification refinement");
 }
+void test_symmetric_alternative() {
+  const auto evaluate = [](const std::vector<RayRequest>& rays) {
+    std::vector<std::vector<double>> values;
+    for (const auto& ray : rays) {
+      values.push_back({2, 5 + ray.u + 0.3 * ray.v,
+                        3 + ray.u * ray.u + ray.v * ray.v});
+    }
+    return values;
+  };
+  Quadtree tree(2, 3, -1, 2, -2, 2, 2, 3, 8, 100000, 32, 1, evaluate);
+  tree.refine({0});
+  const auto midpoints = tree.fine_rays();
+  const auto alternatives = tree.shifted_rays();
+  require(alternatives.size() == 2 * midpoints.size(),
+          "alternative quadrature must have two rays per cell");
+  std::set<Key> keys;
+  for (const auto& ray : midpoints) keys.insert(ray.key);
+  long double area = 0;
+  long double quadratic_error = 0;
+  bool positive_diagonal = false, negative_diagonal = false;
+  for (std::size_t i = 0; i < midpoints.size(); ++i) {
+    const auto& midpoint = midpoints[i];
+    const auto& a = alternatives[2*i];
+    const auto& b = alternatives[2*i+1];
+    require(keys.insert(a.key).second && keys.insert(b.key).second,
+            "alternative ray identifiers collide");
+    require(std::abs(a.u + b.u - 2 * midpoint.u) < 1e-14 &&
+                std::abs(a.v + b.v - 2 * midpoint.v) < 1e-14,
+            "alternative probes are not symmetric");
+    positive_diagonal |= (a.u - midpoint.u) * (a.v - midpoint.v) > 0;
+    negative_diagonal |= (a.u - midpoint.u) * (a.v - midpoint.v) < 0;
+    area += a.area + b.area;
+    for (std::size_t f = 0; f < 2; ++f) {
+      const long double alternative = a.area * tree.intensity(a.key)[f] +
+                                      b.area * tree.intensity(b.key)[f];
+      const long double midpoint_value = midpoint.area * tree.intensity(midpoint.key)[f];
+      require(std::abs(alternative - midpoint_value) < 1e-12L,
+              "constant or linear alternative quadrature is not exact");
+    }
+    quadratic_error += std::abs(
+        a.area * tree.intensity(a.key)[2] + b.area * tree.intensity(b.key)[2] -
+        midpoint.area * tree.intensity(midpoint.key)[2]);
+  }
+  require(area == 48, "alternative weights do not cover the screen");
+  require(positive_diagonal && negative_diagonal,
+          "alternative probe diagonals did not alternate");
+  const auto repeated = tree.shifted_rays();
+  for (std::size_t i = 0; i < alternatives.size(); ++i) {
+    require(alternatives[i].u == repeated[i].u && alternatives[i].v == repeated[i].v &&
+                !(alternatives[i].key < repeated[i].key) &&
+                !(repeated[i].key < alternatives[i].key),
+            "alternative sampling is not deterministic");
+  }
+  std::vector<std::size_t> all(tree.leaves().size());
+  for (std::size_t i = 0; i < all.size(); ++i) all[i] = i;
+  tree.refine(all);
+  const auto fine_midpoints = tree.fine_rays();
+  const auto fine_alternatives = tree.shifted_rays();
+  long double fine_error = 0;
+  for (std::size_t i = 0; i < fine_midpoints.size(); ++i) {
+    const auto& a = fine_alternatives[2*i];
+    const auto& b = fine_alternatives[2*i+1];
+    const auto& midpoint = fine_midpoints[i];
+    fine_error += std::abs(
+        a.area * tree.intensity(a.key)[2] + b.area * tree.intensity(b.key)[2] -
+        midpoint.area * tree.intensity(midpoint.key)[2]);
+  }
+  require(std::abs(fine_error / quadratic_error - 0.25L) < 1e-12L,
+          "alternative discrepancy did not decrease at second order");
+
+  bool failed = false;
+  try {
+    Quadtree limited(1, 1, -1, 1, -1, 1, 1, 1, 4, 12, 16, 1,
+                     [](const std::vector<RayRequest>& rays) {
+      return std::vector<std::vector<double>>(rays.size(), {1});
+    });
+    limited.shifted_rays();
+  } catch (const ConvergenceFailure&) {
+    failed = true;
+  }
+  require(failed, "alternative probes bypassed the ray-count safeguard");
+}
 }  // namespace
 
 int main() {
   test_constant_and_reuse();
   test_absolute_local_errors();
   test_gaussians_and_limits();
+  test_symmetric_alternative();
 }
