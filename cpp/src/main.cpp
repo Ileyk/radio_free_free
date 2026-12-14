@@ -103,6 +103,7 @@ struct Options {
   double longitudinal_absolute_budget_fraction = 0.1;
   double longitudinal_compression_budget_fraction = 0.1;
   std::size_t frequency_count = 64;
+  std::size_t reference_frequency_count = 0;  // Unspecified until parsing ends.
   std::size_t image_nu = 128;
   std::size_t image_nv = 128;
   std::size_t ray_samples = 128;
@@ -667,7 +668,7 @@ void usage(std::ostream& out) {
          "  Or: rff-transfer --input model.py --output result.csv"
          " --n0 cm^-3 --temperature0 K --length0 R_sun\n"
          "  Spectrum: [--mode spectrum] --frequency-min-hz Hz"
-         " --frequency-max-hz Hz [--frequency-count N]\n"
+         " --frequency-max-hz Hz [--frequency-count N] [--reference-frequency-count M]\n"
          "  Stopping: [--relative-intensity-threshold (0,1)]"
          " (alias --relative_intensity_threshold; default 1e-3)\n"
          "  Analytical Python input: [--image-resolution NU NV]"
@@ -912,6 +913,8 @@ Options parse_command_line_options(int argc, char** argv) {
       options.frequency_max = parse_positive(value, key);
     } else if (key == "--frequency-count") {
       options.frequency_count = parse_count(value);
+    } else if (key == "--reference-frequency-count") {
+      options.reference_frequency_count = parse_integer_at_least(value, key, 2);
     } else if (key == "--ray-samples") {
       options.ray_samples =
           parse_integer_at_least(value, "--ray-samples", 1);
@@ -963,6 +966,12 @@ Options parse_command_line_options(int argc, char** argv) {
     throw std::invalid_argument(
         "spectrum mode requires --frequency-min-hz less than "
         "--frequency-max-hz");
+  }
+  if (options.reference_frequency_count == 0) {
+    options.reference_frequency_count = std::min<std::size_t>(7, options.frequency_count);
+  } else if (options.reference_frequency_count > options.frequency_count) {
+    throw std::invalid_argument(
+        "--reference-frequency-count must not exceed --frequency-count");
   }
   if (options.relative_intensity_threshold >= 1.0) {
     throw std::invalid_argument(
@@ -1061,7 +1070,7 @@ Options parse_parameter_file(const std::string& path) {
       {"output", {"path"}},
       {"physics", {"n0", "temperature0", "length0"}},
       {"spectrum", {"frequency_min_hz", "frequency_max_hz",
-                    "frequency_count"}},
+                    "frequency_count", "reference_frequency_count"}},
       {"rays", {"ray_bounds", "ray_samples"}},
       {"screen", {"image_bounds", "image_resolution", "view_theta_deg",
                   "view_phi_deg"}},
@@ -1141,6 +1150,8 @@ Options parse_parameter_file(const std::string& path) {
         }
       };
   append_optional_scalar("spectrum", "frequency_count", "--frequency-count");
+  append_optional_scalar("spectrum", "reference_frequency_count",
+                         "--reference-frequency-count");
   append_optional_scalar("rays", "ray_samples", "--ray-samples");
   append_optional_scalar("screen", "view_theta_deg", "--view-theta-deg");
   append_optional_scalar("screen", "view_phi_deg", "--view-phi-deg");
@@ -2741,25 +2752,32 @@ RaySampleView precompute_ray_samples(const Grid& grid, const FieldView& fields,
   return samples;
 }
 
-std::vector<double> adaptive_reference_frequencies(const Options& options) {
+std::vector<double> spectrum_frequencies(const Options& options) {
+  std::vector<double> frequencies(options.frequency_count);
   const double log_min = std::log(options.frequency_min);
   const double log_max = std::log(options.frequency_max);
-  const double half_decade = 0.5 * std::log(10.0);
-  std::vector<double> frequencies{options.frequency_min};
-  for (std::size_t step = 1;; ++step) {
-    const double log_frequency = log_min + step * half_decade;
-    if (log_frequency >= log_max) {
-      break;
-    }
-    const double frequency = std::exp(log_frequency);
-    if (frequency > frequencies.back() && frequency < options.frequency_max) {
-      frequencies.push_back(frequency);
-    }
+  for (std::size_t i = 0; i < options.frequency_count; ++i) {
+    const double fraction =
+        static_cast<double>(i) / (options.frequency_count - 1);
+    frequencies[i] = std::exp(log_min + fraction * (log_max - log_min));
   }
-  if (frequencies.back() != options.frequency_max) {
-    frequencies.push_back(options.frequency_max);
-  }
+  frequencies.front() = options.frequency_min;
+  frequencies.back() = options.frequency_max;
   return frequencies;
+}
+
+std::vector<double> adaptive_reference_frequencies(const Options& options) {
+  const auto spectrum = spectrum_frequencies(options);
+  const auto count = options.reference_frequency_count;
+  std::vector<double> references;
+  references.reserve(count);
+  // Round each ideal log-grid index independently, breaking ties upward.
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto index = static_cast<std::size_t>(std::round(
+        static_cast<long double>(i) * (spectrum.size() - 1) / (count - 1)));
+    references.push_back(spectrum[index]);
+  }
+  return references;
 }
 
 template <typename Sampler>
@@ -5706,20 +5724,6 @@ double integrate_image(const Kokkos::View<double**>& image,
   return projected_intensity_area;
 }
 
-std::vector<double> spectrum_frequencies(const Options& options) {
-  std::vector<double> frequencies(options.frequency_count);
-  const double log_min = std::log(options.frequency_min);
-  const double log_max = std::log(options.frequency_max);
-  for (std::size_t i = 0; i < options.frequency_count; ++i) {
-    const double fraction =
-        static_cast<double>(i) / (options.frequency_count - 1);
-    frequencies[i] = std::exp(log_min + fraction * (log_max - log_min));
-  }
-  frequencies.front() = options.frequency_min;
-  frequencies.back() = options.frequency_max;
-  return frequencies;
-}
-
 void write_spectrum(const std::string& path, const std::vector<double>& frequencies,
                     const std::vector<double>& projected_intensity_areas,
                     const ViewGeometry& view, const Grid& grid,
@@ -5784,10 +5788,10 @@ void write_analytical_spectrum(
        "_stop_surface");
   out << "# stop_surface_pattern: " << surface_prefix << "_%03d.vtk\n";
   out << "# stop_surface_reference_frequency_count: "
-      << adaptive_reference_frequencies(options).size() << '\n';
+      << options.reference_frequency_count << '\n';
   if (options.adaptive_longitudinal) {
     out << "# integration_tolerance: " << options.integration_tolerance << '\n';
-    out << "# adaptive_reference_frequency_spacing_decades: 0.5\n";
+    out << "# adaptive_reference_frequency_selection: nearest_log_grid_index\n";
     out << "# longitudinal_error_normalization: "
         << options.longitudinal_error_normalization << '\n';
     out << "# longitudinal_absolute_budget_fraction: "

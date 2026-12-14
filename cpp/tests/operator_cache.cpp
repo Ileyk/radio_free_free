@@ -13,6 +13,26 @@ bool same_operator(const SegmentOperator& a, const SegmentOperator& b) {
          a.source_contribution == b.source_contribution;
 }
 
+void test_reference_frequencies() {
+  Options options;
+  options.frequency_min = 1e9;
+  options.frequency_max = 1e12;
+  options.frequency_count = 100;
+  options.reference_frequency_count = 7;
+  const auto grid = spectrum_frequencies(options);
+  const auto refs = adaptive_reference_frequencies(options);
+  require(refs == std::vector<double>{grid[0], grid[17], grid[33], grid[50],
+                                      grid[66], grid[83], grid[99]},
+          "references must be the nearest spectrum entries");
+  options.reference_frequency_count = 2;
+  require(adaptive_reference_frequencies(options) ==
+              std::vector<double>{grid.front(), grid.back()},
+          "two references must select both endpoints");
+  options.reference_frequency_count = options.frequency_count;
+  require(adaptive_reference_frequencies(options) == grid,
+          "all spectrum entries must be selectable");
+}
+
 void test_cache() {
   CompensatedSum sum;
   sum.add(1.0e20L);
@@ -263,6 +283,7 @@ void compare_partitions(const char* parameter_file, bool expect_fallback) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  test_reference_frequencies();
   test_cache();
   if (argc > 1) {
     Kokkos::initialize(argc, argv);

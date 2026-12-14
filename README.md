@@ -116,7 +116,8 @@ rff-transfer --config runs/1/parameters.ini
 
 The INI-style parameter file groups settings by section: `[model]` (`input`),
 `[output]` (`path`), `[physics]` (`n0`, `temperature0`, `length0`),
-`[spectrum]` (`frequency_min_hz`, `frequency_max_hz`, `frequency_count`),
+`[spectrum]` (`frequency_min_hz`, `frequency_max_hz`, `frequency_count`,
+`reference_frequency_count`),
 `[rays]` (`ray_bounds`, `ray_samples`), `[screen]` (`image_bounds`,
 `image_resolution`, `view_theta_deg`, `view_phi_deg`), and `[integration]`
 (`relative_intensity_threshold`, `adaptive_longitudinal`,
@@ -334,7 +335,7 @@ Analytical transfer uses uniform midpoint sampling by default. With
 `--adaptive-longitudinal`, `--ray-samples` sets the initial interval count
 across `--ray-bounds`; intervals are halved where the affine transfer-operator
 error exceeds `--integration-tolerance` (default `1e-3`). Refinement is tested
-at reference frequencies spaced by half a decade, and the resulting per-ray
+at selected spectrum frequencies, and the resulting per-ray
 segments are reused for the full spectrum. A coarse pilot establishes a
 screen-wide intensity scale; pilot misses trigger a finer pilot, and
 the refined reference ray is independently checked for convergence. Adjacent
@@ -387,6 +388,15 @@ ray-sampling resolution, image resolution and domain extent. The longitudinal
 tolerance excludes the separate final-integration early-termination error
 controlled by `relative_intensity_threshold`; use a substantially smaller
 threshold in accuracy benchmarks.
+
+Set `reference_frequency_count` in `[spectrum]` or pass
+`--reference-frequency-count M` to select M of the N output frequencies.
+The count must be between 2 and N inclusive. If omitted, it defaults to
+`min(7, N)`. Both endpoints are included. For each ideal logarithmic target
+the solver takes the nearest spectrum index, rounding ties upward.
+For N = 100 and M = 7 the zero-based indices are 0, 17, 33, 50, 66, 83, 99.
+Choose a larger M when extending the frequency range to maintain similar
+logarithmic spacing.
 
 `rff-transfer` also writes one legacy VTK `POLYDATA` stop surface per reference
 frequency beside the spectrum CSV, whether longitudinal integration is

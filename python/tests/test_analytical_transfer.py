@@ -121,6 +121,7 @@ class AnalyticalTransferTests(unittest.TestCase):
                         "frequency_min_hz = 1e9",
                         "frequency_max_hz = 1e10",
                         "frequency_count = 3",
+                        "reference_frequency_count = 2",
                         "[rays]",
                         "ray_bounds = -1, 1",
                         "ray_samples = 8",
@@ -155,6 +156,7 @@ class AnalyticalTransferTests(unittest.TestCase):
             profiling = profiling_path.read_text()
 
         self.assertIn("Wrote 3", result.stdout)
+        self.assertIn("# stop_surface_reference_frequency_count: 2", metadata)
         self.assertEqual(output.observer_sampling.image_resolution, (2, 2))
         self.assertEqual(output.observer_sampling.ray_samples, 8)
         self.assertIn(
@@ -785,7 +787,7 @@ class AnalyticalTransferTests(unittest.TestCase):
         self.assertIn("# longitudinal_integration: adaptive_refinement", metadata)
         self.assertIn("# integration_tolerance: 0.001", metadata)
         self.assertIn(
-            "# adaptive_reference_frequency_spacing_decades: 0.5", metadata
+            "# adaptive_reference_frequency_selection: nearest_log_grid_index", metadata
         )
         self.assertEqual(len(surfaces), 3)
         self.assertTrue(
